@@ -12,15 +12,14 @@ from fastapi.staticfiles import StaticFiles
 from analyzer.advice import advise
 from analyzer.capacity import assess
 from analyzer.ollama_client import status as llm_status
-from analyzer.paths import db_path
 from analyzer.service import (
     concurrency,
     denials,
     export_csv,
-    ingest,
     meta,
     query_from_values,
     session_rows,
+    start_ingest,
     summary,
     timeline,
     user_events,
@@ -32,7 +31,11 @@ STATIC = Path(__file__).resolve().parent / "static"
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    ingest()
+    from analyzer.store import async_connect
+
+    connection = await async_connect()
+    await connection.close()
+    start_ingest()
     yield
 
 
@@ -65,7 +68,7 @@ def _query(
 
 @app.get("/api/meta")
 def api_meta() -> dict:
-    return meta(db_path())
+    return meta(None)
 
 
 @app.get("/api/summary")
@@ -76,7 +79,7 @@ def api_summary(
     feature: str | None = None,
     user: str | None = None,
 ) -> dict:
-    return summary(db_path(), _query(from_, to, servers, feature, user))
+    return summary(None, _query(from_, to, servers, feature, user))
 
 
 @app.get("/api/timeline")
@@ -87,7 +90,7 @@ def api_timeline(
     feature: str | None = None,
     user: str | None = None,
 ) -> dict:
-    return timeline(db_path(), _query(from_, to, servers, feature, user))
+    return timeline(None, _query(from_, to, servers, feature, user))
 
 
 @app.get("/api/concurrency")
@@ -98,7 +101,7 @@ def api_concurrency(
     feature: str | None = None,
     user: str | None = None,
 ) -> dict:
-    return concurrency(db_path(), _query(from_, to, servers, feature, user))
+    return concurrency(None, _query(from_, to, servers, feature, user))
 
 
 @app.get("/api/users")
@@ -109,7 +112,7 @@ def api_users(
     feature: str | None = None,
     user: str | None = None,
 ) -> dict:
-    return users(db_path(), _query(from_, to, servers, feature, user))
+    return users(None, _query(from_, to, servers, feature, user))
 
 
 @app.get("/api/events")
@@ -120,7 +123,7 @@ def api_events(
     feature: str | None = None,
     exact: str | None = None,
 ) -> dict:
-    return user_events(db_path(), _query(from_, to, servers, feature, None, exact))
+    return user_events(None, _query(from_, to, servers, feature, None, exact))
 
 
 @app.get("/api/capacity")
@@ -131,7 +134,7 @@ def api_capacity(
     feature: str | None = None,
     user: str | None = None,
 ) -> dict:
-    return assess(db_path(), _query(from_, to, servers, feature, user))
+    return assess(None, _query(from_, to, servers, feature, user))
 
 
 @app.get("/api/llm")
@@ -147,7 +150,7 @@ def api_advice(
     feature: str | None = None,
     user: str | None = None,
 ) -> dict:
-    return advise(db_path(), _query(from_, to, servers, feature, user))
+    return advise(None, _query(from_, to, servers, feature, user))
 
 
 @app.get("/api/denials")
@@ -158,7 +161,7 @@ def api_denials(
     feature: str | None = None,
     user: str | None = None,
 ) -> dict:
-    return denials(db_path(), _query(from_, to, servers, feature, user))
+    return denials(None, _query(from_, to, servers, feature, user))
 
 
 @app.get("/api/sessions")
@@ -169,7 +172,7 @@ def api_sessions(
     feature: str | None = None,
     user: str | None = None,
 ) -> dict:
-    return session_rows(db_path(), _query(from_, to, servers, feature, user))
+    return session_rows(None, _query(from_, to, servers, feature, user))
 
 
 @app.get("/api/export.csv")
@@ -181,12 +184,13 @@ def api_export(
     user: str | None = None,
 ) -> StreamingResponse:
     return StreamingResponse(
-        export_csv(db_path(), _query(from_, to, servers, feature, user)),
+        export_csv(None, _query(from_, to, servers, feature, user)),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": "attachment; filename=modelstudio-licenses-msk.csv"},
     )
 
 
 @app.post("/api/reload")
-def api_reload() -> dict:
-    return ingest()
+async def api_reload() -> dict:
+    start_ingest()
+    return meta()

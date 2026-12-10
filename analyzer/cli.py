@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
 
 from analyzer import __version__
 from analyzer.envfile import load_dotenv, server_port
-from analyzer.paths import db_path
 from analyzer.advice import advise
 from analyzer.capacity import assess
 from analyzer.service import (
@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     command = args.command or "serve"
     if command == "ingest":
-        _print_ingest(ingest())
+        _print_ingest(asyncio.run(ingest()))
     elif command == "report":
         _print_report(args)
     elif command == "advise":
@@ -77,12 +77,12 @@ def _print_ingest(info: dict) -> None:
 
 
 def _print_report(args: argparse.Namespace) -> None:
-    ingest()
+    asyncio.run(ingest())
     query = _query(args)
     info = meta()
-    report = summary(db_path(), query)
-    people = users(db_path(), query)["users"]
-    refused = denials(db_path(), query)["denials"][:8]
+    report = summary(None, query)
+    people = users(None, query)["users"]
+    refused = denials(None, query)["denials"][:8]
     print("Лицензии Model Studio — сводка обращений, время МСК")
     if info.get("range"):
         print(f"Журналы: {info['range']['from']} — {info['range']['to']}")
@@ -114,14 +114,14 @@ def _print_report(args: argparse.Namespace) -> None:
             print(f"  {item['ts_msk']}  {item['username']}@{item['client_host']}  {item['feature']}  {reason}")
     for warning in info.get("warnings") or []:
         print(f"! {warning}")
-    _print_capacity(assess(db_path(), query))
+    _print_capacity(assess(None, query))
     print("\nТекст модели: python -m analyzer advise")
 
 
 def _print_advise(args: argparse.Namespace) -> None:
-    ingest()
+    asyncio.run(ingest())
     query = _query(args)
-    payload = advise(db_path(), query)
+    payload = advise(None, query)
     _print_capacity(payload["facts"])
     llm = payload["llm"]
     if not llm.get("ok"):

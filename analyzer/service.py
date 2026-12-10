@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
+import queue
 import threading
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -14,13 +16,29 @@ from pathlib import Path
 from analyzer.flexcodes import reason_ru
 from analyzer.models import USER_KINDS
 from analyzer.parser import iter_log_files, open_log_stream
-from analyzer.paths import db_path, log_dir
+from analyzer.paths import log_dir
 from analyzer.sessions import SessionBuilder
-from analyzer.store import DatabaseWriter, connect
+from analyzer.store import (
+    async_connect,
+    connect,
+    copy_events,
+    copy_session_rows,
+    replace_server_sessions,
+    server_bounds,
+    upsert_meta,
+    upsert_server,
+)
 from analyzer.timezones import MSK, format_offset, msk_relation
 
 _LOCK = threading.Lock()
-_BATCH = 4000
+_BATCH = 8000
+_loading = False
+_ingest_guard: asyncio.Lock | None = None
+_guard_loop: asyncio.AbstractEventLoop | None = None
+
+
+def is_loading() -> bool:
+    return _loading
 
 USER_SQL = ("out", "in", "denied", "queued", "unsupported")
 ATTEMPT_KINDS = ("out", "denied", "queued")
@@ -44,9 +62,33 @@ class Query:
     exact: str | None = None
 
 
-def ingest(log_directory: Path | None = None, database: Path | None = None) -> dict:
+async def ingest(log_directory: Path | None = None) -> dict:
+    """Читает журналы в фоне относительно запросов и пишет события без дублей."""
+    global _loading, _ingest_guard, _guard_loop
+    loop = asyncio.get_running_loop()
+    if _ingest_guard is None or _guard_loop is not loop:
+        _ingest_guard = asyncio.Lock()
+        _guard_loop = loop
+    async with _ingest_guard:
+        _loading = True
+        try:
+            return await _ingest(log_directory)
+        finally:
+            _loading = False
+
+
+def start_ingest(log_directory: Path | None = None) -> None:
+    """Ставит загрузку в цикл сервера и сразу возвращает управление."""
+    task = asyncio.current_task()
+    for job in asyncio.all_tasks():
+        if job is not task and getattr(job, "_analyzer_ingest", False) and not job.done():
+            return
+    created = asyncio.create_task(ingest(log_directory))
+    created._analyzer_ingest = True  # type: ignore[attr-defined]
+
+
+async def _ingest(log_directory: Path | None) -> dict:
     log_directory = log_directory or log_dir()
-    database = database or db_path()
     log_directory.mkdir(parents=True, exist_ok=True)
     warnings: list[str] = []
     overrides, override_warnings = _load_overrides(log_directory)
@@ -56,73 +98,128 @@ def ingest(log_directory: Path | None = None, database: Path | None = None) -> d
         warnings.append(
             "В каталоге журналов нет файлов. Положите сюда flex.log каждого сервера: один файл — один сервер."
         )
-    now = datetime.now(MSK).isoformat(timespec="seconds")
+    connection = await async_connect()
+    try:
+        for path in files:
+            try:
+                print(f"Читаю {path.name}…", flush=True)
+                await _ingest_file(connection, path, overrides.get(path.name))
+            except Exception as exc:  # noqa: BLE001 — один битый файл не должен гасить остальные
+                await connection.rollback()
+                warnings.append(f"{path.name}: файл не разобран ({exc}).")
+                print(f"{path.name}: {exc}", flush=True)
+        now = datetime.now(MSK).isoformat(timespec="seconds")
+        await upsert_meta(
+            connection,
+            [
+                ("ingested_at", now),
+                ("log_dir", str(log_directory)),
+                ("warnings", json.dumps(warnings, ensure_ascii=False)),
+            ],
+        )
+        await connection.commit()
+    finally:
+        await connection.close()
+    return meta()
+
+
+async def _ingest_file(connection, path: Path, override: str | None) -> None:
+    batches: queue.Queue = queue.Queue(maxsize=3)
+    stop = threading.Event()
+
+    def push(kind: str, payload) -> bool:
+        while not stop.is_set():
+            try:
+                batches.put((kind, payload), timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def produce() -> None:
+        running, events = open_log_stream(path, override)
+        builder = SessionBuilder(collect=False)
+        event_batch: list = []
+        session_batch: list = []
+        try:
+            for event in events:
+                event_batch.append(event)
+                session_batch.extend(builder.add(event))
+                if len(event_batch) >= _BATCH:
+                    if not push("events", event_batch):
+                        return
+                    event_batch = []
+                if len(session_batch) >= _BATCH:
+                    if not push("sessions", session_batch):
+                        return
+                    session_batch = []
+            session_batch.extend(builder.finish())
+            if event_batch and not push("events", event_batch):
+                return
+            if session_batch and not push("sessions", session_batch):
+                return
+            notes = list(running.warnings)
+            if builder.orphans:
+                notes.append(f"{builder.orphans} возвратов не удалось связать с выдачей.")
+            push("end", (running, notes))
+        except Exception as exc:  # noqa: BLE001 — отдаём ошибку в цикл сервера
+            push("error", exc)
+
+    producer = asyncio.create_task(asyncio.to_thread(produce))
+    inserted = 0
+    try:
+        while True:
+            kind, payload = await asyncio.to_thread(batches.get)
+            if kind == "error":
+                raise payload
+            if kind == "events":
+                inserted += await copy_events(connection, payload)
+                await connection.commit()
+            elif kind == "sessions":
+                await copy_session_rows(connection, payload)
+                await connection.commit()
+            elif kind == "end":
+                running, notes = payload
+                await replace_server_sessions(connection, path.stem)
+                user_events, first_msk, last_msk = await server_bounds(connection, path.stem)
+                await upsert_server(
+                    connection,
+                    (
+                        path.stem,
+                        path.name,
+                        running.hostname,
+                        running.tz_label,
+                        running.tz_source,
+                        running.offset_minutes,
+                        json.dumps(notes, ensure_ascii=False),
+                        user_events,
+                        first_msk,
+                        last_msk,
+                    ),
+                )
+                await connection.commit()
+                print(f"{path.name}: в базе {user_events} обращений, новых строк {inserted}", flush=True)
+                break
+    finally:
+        stop.set()
+        await producer
+
+
+def meta(database: Path | str | None = None) -> dict:
+    empty = {
+        "ingested_at": None,
+        "log_dir": str(log_dir()),
+        "warnings": ["Сводка ещё не собрана."],
+        "servers": [],
+        "features": [],
+        "range": None,
+        "loading": is_loading(),
+    }
+    try:
+        connection = connect(database)
+    except Exception:
+        return empty
     with _LOCK:
-        with DatabaseWriter(database, ingested_at=now, log_dir=str(log_directory)) as writer:
-            for path in files:
-                try:
-                    _ingest_file(writer, path, overrides.get(path.name))
-                except Exception as exc:  # noqa: BLE001 — один битый файл не должен гасить остальные
-                    warnings.append(f"{path.name}: файл не разобран ({exc}).")
-                    if writer.connection is not None:
-                        writer.connection.execute("DELETE FROM events WHERE server_id = ?", (path.stem,))
-                        writer.connection.execute("DELETE FROM sessions WHERE server_id = ?", (path.stem,))
-                        writer.connection.execute("DELETE FROM servers WHERE server_id = ?", (path.stem,))
-            writer.finish(warnings)
-    return meta(database)
-
-
-def _ingest_file(writer: DatabaseWriter, path: Path, override: str | None) -> None:
-    running, events = open_log_stream(path, override)
-    builder = SessionBuilder(collect=False)
-    event_batch: list = []
-    session_batch: list = []
-
-    def flush() -> None:
-        if event_batch:
-            writer.add_events(event_batch)
-            event_batch.clear()
-        if session_batch:
-            writer.add_sessions(session_batch)
-            session_batch.clear()
-
-    for event in events:
-        event_batch.append(event)
-        session_batch.extend(builder.add(event))
-        if len(event_batch) >= _BATCH or len(session_batch) >= _BATCH:
-            flush()
-    session_batch.extend(builder.finish())
-    flush()
-    notes = list(running.warnings)
-    if builder.orphans:
-        notes.append(f"{builder.orphans} возвратов не удалось связать с выдачей.")
-    writer.add_server(
-        server_id=path.stem,
-        source_file=path.name,
-        hostname=running.hostname,
-        tz_label=running.tz_label,
-        tz_source=running.tz_source,
-        offset_minutes=running.offset_minutes,
-        warnings=notes,
-        user_events=running.user_events,
-        first_msk=running.first_msk,
-        last_msk=running.last_msk,
-    )
-
-
-def meta(database: Path | None = None) -> dict:
-    database = database or db_path()
-    if not database.exists():
-        return {
-            "ingested_at": None,
-            "log_dir": str(log_dir()),
-            "warnings": ["Сводка ещё не собрана."],
-            "servers": [],
-            "features": [],
-            "range": None,
-        }
-    with _LOCK:
-        connection = connect(database, readonly=True)
         try:
             meta_rows = {row["key"]: row["value"] for row in connection.execute("SELECT key, value FROM meta")}
             servers = [dict(row) for row in connection.execute("SELECT * FROM servers ORDER BY server_id")]
@@ -165,13 +262,18 @@ def meta(database: Path | None = None) -> dict:
     span = None
     if bounds and bounds[0] and bounds[1]:
         span = {"from": bounds[0], "to": bounds[1]}
+    if is_loading():
+        warnings.insert(0, "Журналы читаются в PostgreSQL. Сводка обновится, когда загрузка закончится.")
+    if not meta_rows.get("ingested_at") and not is_loading() and not server_payload:
+        warnings.insert(0, "Сводка ещё не собрана.")
     return {
         "ingested_at": meta_rows.get("ingested_at"),
-        "log_dir": meta_rows.get("log_dir"),
+        "log_dir": meta_rows.get("log_dir") or str(log_dir()),
         "warnings": warnings,
         "servers": server_payload,
         "features": features,
         "range": span,
+        "loading": is_loading(),
     }
 
 
@@ -193,7 +295,7 @@ def summary(database: Path, query: Query) -> dict:
         "avg_duration_sec": None,
         "median_duration_sec": None,
     }
-    if not database.exists() or (query.servers is not None and not query.servers):
+    if query.servers is not None and not query.servers:
         return empty
     where, args = _event_where(query)
     session_where, session_args = _session_where(query)
@@ -203,11 +305,11 @@ def summary(database: Path, query: Query) -> dict:
             counts = connection.execute(
                 f"""
                 SELECT
-                    COALESCE(SUM(kind = 'out'), 0),
-                    COALESCE(SUM(kind = 'denied'), 0),
-                    COALESCE(SUM(kind = 'queued'), 0),
-                    COALESCE(SUM(kind = 'in'), 0),
-                    COALESCE(SUM(kind IN ('out', 'denied', 'queued')), 0),
+                    COUNT(*) FILTER (WHERE kind = 'out'),
+                    COUNT(*) FILTER (WHERE kind = 'denied'),
+                    COUNT(*) FILTER (WHERE kind = 'queued'),
+                    COUNT(*) FILTER (WHERE kind = 'in'),
+                    COUNT(*) FILTER (WHERE kind IN ('out', 'denied', 'queued')),
                     COUNT(DISTINCT CASE WHEN username_fold != '' THEN username_fold END),
                     COUNT(DISTINCT CASE WHEN client_host_fold != '' THEN client_host_fold END)
                 FROM events
@@ -219,10 +321,10 @@ def summary(database: Path, query: Query) -> dict:
                 f"""
                 SELECT
                     COUNT(*),
-                    COALESCE(SUM(status = 'open'), 0),
-                    COALESCE(SUM(status = 'interrupted'), 0),
-                    COALESCE(SUM(CASE WHEN status = 'closed' THEN IFNULL(duration_sec, 0) ELSE 0 END), 0),
-                    COALESCE(SUM(status = 'closed'), 0)
+                    COUNT(*) FILTER (WHERE status = 'open'),
+                    COUNT(*) FILTER (WHERE status = 'interrupted'),
+                    COALESCE(SUM(CASE WHEN status = 'closed' THEN COALESCE(duration_sec, 0) ELSE 0 END), 0),
+                    COUNT(*) FILTER (WHERE status = 'closed')
                 FROM sessions
                 WHERE {session_where}
                 """,
@@ -255,7 +357,7 @@ def summary(database: Path, query: Query) -> dict:
 
 
 def timeline(database: Path, query: Query) -> dict:
-    if not database.exists() or (query.servers is not None and not query.servers):
+    if query.servers is not None and not query.servers:
         return {"step_seconds": 3600, "points": []}
     where, args = _event_where(query)
     with _LOCK:
@@ -312,7 +414,7 @@ def timeline(database: Path, query: Query) -> dict:
 
 
 def concurrency(database: Path, query: Query) -> dict:
-    if not database.exists() or (query.servers is not None and not query.servers):
+    if query.servers is not None and not query.servers:
         return {"peak": 0, "peak_at": None, "features": [], "points": []}
     session_where, session_args = _session_where(query)
     with _LOCK:
@@ -343,7 +445,7 @@ def concurrency(database: Path, query: Query) -> dict:
 
 
 def users(database: Path, query: Query) -> dict:
-    if not database.exists() or (query.servers is not None and not query.servers):
+    if query.servers is not None and not query.servers:
         return {"users": []}
     where, args = _event_where(query)
     session_where, session_args = _session_where(query)
@@ -358,7 +460,7 @@ def users(database: Path, query: Query) -> dict:
 
 
 def user_events(database: Path, query: Query) -> dict:
-    if not database.exists() or (query.servers is not None and not query.servers):
+    if query.servers is not None and not query.servers:
         return {"events": []}
     where, args = _event_where(query)
     with _LOCK:
@@ -383,7 +485,7 @@ def user_events(database: Path, query: Query) -> dict:
 
 
 def denials(database: Path, query: Query, limit: int = 500) -> dict:
-    if not database.exists() or (query.servers is not None and not query.servers):
+    if query.servers is not None and not query.servers:
         return {"total": 0, "truncated": False, "denials": []}
     where, args = _event_where(query)
     denied = f"{where} AND kind = 'denied'"
@@ -402,7 +504,7 @@ def denials(database: Path, query: Query, limit: int = 500) -> dict:
                     FROM events
                     WHERE {denied}
                     ORDER BY ts_msk DESC, line_no DESC
-                    LIMIT ?
+                    LIMIT %s
                     """,
                     [*args, limit],
                 )
@@ -417,7 +519,7 @@ def denials(database: Path, query: Query, limit: int = 500) -> dict:
 
 
 def session_rows(database: Path, query: Query, limit: int = 500) -> dict:
-    if not database.exists() or (query.servers is not None and not query.servers):
+    if query.servers is not None and not query.servers:
         return {"total": 0, "truncated": False, "sessions": []}
     session_where, session_args = _session_where(query)
     with _LOCK:
@@ -436,7 +538,7 @@ def session_rows(database: Path, query: Query, limit: int = 500) -> dict:
                 FROM sessions
                 WHERE {session_where}
                 ORDER BY start_msk DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 [*session_args, limit],
             ).fetchall()
@@ -472,7 +574,7 @@ def export_csv(database: Path, query: Query):
             ]
         )
         yield "\ufeff" + buffer.getvalue()
-        if not database.exists() or (query.servers is not None and not query.servers):
+        if query.servers is not None and not query.servers:
             return
         connection = connect(database, readonly=True)
         try:
@@ -557,26 +659,26 @@ def _event_where(query: Query) -> tuple[str, list]:
     clauses = ["kind IN ('out','in','denied','queued','unsupported')"]
     args: list = []
     if query.start:
-        clauses.append("ts_msk >= ?")
+        clauses.append("ts_msk >= %s")
         args.append(query.start)
     if query.end:
-        clauses.append("ts_msk <= ?")
+        clauses.append("ts_msk <= %s")
         args.append(query.end)
     if query.servers is not None:
         if not query.servers:
             clauses.append("0")
         else:
-            marks = ",".join("?" * len(query.servers))
+            marks = ",".join(["%s"] * len(query.servers))
             clauses.append(f"server_id IN ({marks})")
             args.extend(sorted(query.servers))
     if query.feature:
-        clauses.append("feature = ?")
+        clauses.append("feature = %s")
         args.append(query.feature)
     if query.exact:
-        clauses.append("username_fold = ?")
+        clauses.append("username_fold = %s")
         args.append(query.exact.casefold())
     elif query.user:
-        clauses.append("instr(username_fold || ' ' || ifnull(client_host_fold, ''), ?) > 0")
+        clauses.append("strpos(username_fold || ' ' || COALESCE(client_host_fold, ''), %s) > 0")
         args.append(query.user.casefold())
     return " AND ".join(clauses), args
 
@@ -588,23 +690,23 @@ def _session_where(query: Query) -> tuple[str, list]:
         if not query.servers:
             clauses.append("0")
         else:
-            marks = ",".join("?" * len(query.servers))
+            marks = ",".join(["%s"] * len(query.servers))
             clauses.append(f"server_id IN ({marks})")
             args.extend(sorted(query.servers))
     if query.feature:
-        clauses.append("feature = ?")
+        clauses.append("feature = %s")
         args.append(query.feature)
     if query.exact:
-        clauses.append("username_fold = ?")
+        clauses.append("username_fold = %s")
         args.append(query.exact.casefold())
     elif query.user:
-        clauses.append("instr(username_fold || ' ' || ifnull(client_host_fold, ''), ?) > 0")
+        clauses.append("strpos(username_fold || ' ' || COALESCE(client_host_fold, ''), %s) > 0")
         args.append(query.user.casefold())
     if query.start:
-        clauses.append("(effective_end_msk IS NULL OR effective_end_msk = '' OR effective_end_msk >= ?)")
+        clauses.append("(effective_end_msk IS NULL OR effective_end_msk = '' OR effective_end_msk >= %s)")
         args.append(query.start)
     if query.end:
-        clauses.append("(start_msk IS NULL OR start_msk = '' OR start_msk <= ?)")
+        clauses.append("(start_msk IS NULL OR start_msk = '' OR start_msk <= %s)")
         args.append(query.end)
     return " AND ".join(clauses), args
 
@@ -615,22 +717,22 @@ def _median_sql(connection, session_where: str, session_args: list, closed_count
     if closed_count % 2:
         row = connection.execute(
             f"""
-            SELECT IFNULL(duration_sec, 0)
+            SELECT COALESCE(duration_sec, 0)
             FROM sessions
             WHERE {session_where} AND status = 'closed'
-            ORDER BY IFNULL(duration_sec, 0)
-            LIMIT 1 OFFSET ?
+            ORDER BY COALESCE(duration_sec, 0)
+            LIMIT 1 OFFSET %s
             """,
             [*session_args, closed_count // 2],
         ).fetchone()
         return int(row[0]) if row else None
     pair = connection.execute(
         f"""
-        SELECT IFNULL(duration_sec, 0)
+        SELECT COALESCE(duration_sec, 0)
         FROM sessions
         WHERE {session_where} AND status = 'closed'
-        ORDER BY IFNULL(duration_sec, 0)
-        LIMIT 2 OFFSET ?
+        ORDER BY COALESCE(duration_sec, 0)
+        LIMIT 2 OFFSET %s
         """,
         [*session_args, closed_count // 2 - 1],
     ).fetchall()
@@ -645,9 +747,9 @@ def _users_sql(connection, where: str, args: list, session_where: str, session_a
         for row in connection.execute(
             f"""
             SELECT username_fold,
-                   COALESCE(SUM(kind = 'out'), 0) AS checkouts,
-                   COALESCE(SUM(kind = 'denied'), 0) AS denials,
-                   COALESCE(SUM(kind = 'queued'), 0) AS queued
+                   COUNT(*) FILTER (WHERE kind = 'out') AS checkouts,
+                   COUNT(*) FILTER (WHERE kind = 'denied') AS denials,
+                   COUNT(*) FILTER (WHERE kind = 'queued') AS queued
             FROM events
             WHERE {where} AND username_fold != ''
             GROUP BY username_fold
@@ -693,8 +795,8 @@ def _users_sql(connection, where: str, args: list, session_where: str, session_a
         for row in connection.execute(
             f"""
             SELECT username_fold,
-                   COALESCE(SUM(IFNULL(duration_sec, 0)), 0) AS hold_sec,
-                   COALESCE(SUM(status = 'open'), 0) AS opens
+                   COALESCE(SUM(COALESCE(duration_sec, 0)), 0) AS hold_sec,
+                   COUNT(*) FILTER (WHERE status = 'open') AS opens
             FROM sessions
             WHERE {session_where} AND username_fold != ''
             GROUP BY username_fold
@@ -717,7 +819,7 @@ def _users_sql(connection, where: str, args: list, session_where: str, session_a
                        ) AS rn
                 FROM events
                 WHERE {where} AND username_fold != '' AND kind IN ('out', 'denied', 'queued')
-            )
+            ) AS ranked
             WHERE rn = 1
             """,
             args,
@@ -767,11 +869,11 @@ def _sql_status(connection, last) -> str:
     found = connection.execute(
         """
         SELECT status FROM sessions
-        WHERE server_id = ?
-          AND IFNULL(feature, '') = ?
-          AND username = ?
-          AND IFNULL(client_host, '') = ?
-          AND start_msk = ?
+        WHERE server_id = %s
+          AND COALESCE(feature, '') = %s
+          AND username = %s
+          AND COALESCE(client_host, '') = %s
+          AND start_msk = %s
         ORDER BY id DESC
         LIMIT 1
         """,
@@ -802,7 +904,7 @@ def _concurrency_stream(connection, session_where: str, session_args: list, quer
             SELECT effective_end_msk, 0, count, feature
             FROM sessions
             WHERE {session_where} AND effective_end_msk IS NOT NULL AND effective_end_msk != ''
-        )
+        ) AS edges
         ORDER BY t, marker
         """,
         [*session_args, *session_args],
@@ -881,17 +983,25 @@ def _concurrency_stream(connection, session_where: str, session_args: list, quer
 
 
 def _load(database: Path, query: Query) -> tuple[list[dict], list[dict]]:
-    if not database.exists():
-        return [], []
     if query.servers is not None and not query.servers:
         return [], []
-    with _LOCK:
-        connection = connect(database, readonly=True)
-        try:
-            events = [dict(row) for row in connection.execute("SELECT * FROM events")]
-            sessions = [dict(row) for row in connection.execute("SELECT * FROM sessions")]
-        finally:
-            connection.close()
+    where, args = _event_where(query)
+    session_where, session_args = _session_where(query)
+    connection = connect(database)
+    try:
+        events = [
+            dict(row)
+            for row in connection.execute(
+                f"SELECT * FROM events WHERE {where} AND kind = ANY(%s) ORDER BY ts_msk, line_no",
+                [*args, list(USER_SQL)],
+            )
+        ]
+        sessions = [
+            dict(row)
+            for row in connection.execute(f"SELECT * FROM sessions WHERE {session_where}", session_args)
+        ]
+    finally:
+        connection.close()
     events = [row for row in events if row["kind"] in USER_SQL and _match(row, query, when="ts_msk")]
     sessions = [row for row in sessions if _match_session(row, query)]
     events.sort(key=lambda row: (row["ts_msk"] or "", row["line_no"]))

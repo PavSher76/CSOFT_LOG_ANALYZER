@@ -23,8 +23,15 @@ def log_dir() -> Path:
     return project_root() / "log_data"
 
 
-def db_path() -> Path:
-    env = os.environ.get("ANALYZER_DB")
-    if env:
-        return Path(env)
-    return project_root() / "data" / "analyzer.sqlite"
+def database_url() -> str:
+    return os.environ.get(
+        "DATABASE_URL",
+        "postgresql://analyzer:analyzer@127.0.0.1:5432/analyzer",
+    )
+
+
+def admin_url() -> str:
+    return os.environ.get(
+        "DATABASE_ADMIN_URL",
+        "postgresql://analyzer:analyzer@127.0.0.1:5432/analyzer",
+    )

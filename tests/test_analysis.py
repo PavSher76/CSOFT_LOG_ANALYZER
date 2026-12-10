@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
 
 from analyzer.demo_data import write_demo
 from analyzer.service import ingest, query_from_values, summary, users
+from tests.support import load_demo
 
 
 class DemoReportTests(unittest.TestCase):
@@ -15,9 +17,9 @@ class DemoReportTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.logs = self.root / "log_data"
-        self.db = self.root / "analyzer.sqlite"
+        self.db = None
         write_demo(self.logs)
-        ingest(self.logs, self.db)
+        load_demo(self.logs)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -49,6 +51,12 @@ class DemoReportTests(unittest.TestCase):
 
         orlov = next(item for item in payload["users"] if item["username"] == "orlov")
         self.assertEqual(orlov["last_status"], "queued")
+
+    def test_second_ingest_does_not_duplicate(self):
+        asyncio.run(ingest(self.logs))
+        report = summary(self.db, query_from_values())
+        self.assertEqual(report["checkouts"], 11)
+        self.assertEqual(report["attempts"], 16)
 
     def test_server_filter_keeps_only_that_clock(self):
         report = summary(self.db, query_from_values(servers="lic-vld-03"))

@@ -536,13 +536,20 @@ async function loadLlmStatus() {
 }
 
 async function boot() {
+  $("reload").disabled = true;
   state.meta = await getJson("/api/meta");
   renderMeta();
   loadLlmStatus();
+  while (state.meta.loading) {
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    state.meta = await getJson("/api/meta");
+    renderMeta();
+  }
   if (!state.rangeTouched && state.meta.range) {
     $("from").value = isoToInput(state.meta.range.from);
     $("to").value = isoToInput(state.meta.range.to);
   }
+  $("reload").disabled = false;
   await refresh();
 }
 

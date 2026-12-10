@@ -1,0 +1,11 @@
+.venv
+venv
+data
+.git
+log_data
+__pycache__
+*.py[cod]
+*.sqlite
+*.sqlite-*
+.env
+.DS_Store

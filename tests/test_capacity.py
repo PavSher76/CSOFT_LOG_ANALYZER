@@ -11,16 +11,17 @@ from analyzer.advice import advise
 from analyzer.capacity import assess
 from analyzer.demo_data import write_demo
 from analyzer.ollama_client import parse_model_json
-from analyzer.service import ingest, query_from_values
+from analyzer.service import query_from_values
+from tests.support import load_demo
 
 
 class CapacityTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.db = self.root / "analyzer.sqlite"
+        self.db = None
         write_demo(self.root / "log_data")
-        ingest(self.root / "log_data", self.db)
+        load_demo(self.root / "log_data")
 
     def tearDown(self):
         self.tmp.cleanup()

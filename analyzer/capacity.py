@@ -82,16 +82,13 @@ def assess(database: Path, query: Query) -> dict:
 
 
 def _event_count(database: Path) -> int:
-    if not database.exists():
-        return 0
-    connection = connect(database, readonly=True)
     try:
-        row = connection.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'events'"
-        ).fetchone()
-        if row is None or row[0] == 0:
-            return 0
-        return int(connection.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+        connection = connect(database)
+    except Exception:
+        return 0
+    try:
+        row = connection.execute("SELECT COUNT(*) FROM events").fetchone()
+        return int(row[0] or 0) if row else 0
     except Exception:
         return 0
     finally:
@@ -122,7 +119,7 @@ def _assess_bounded(database: Path, query: Query) -> dict:
             ]
             totals_row = connection.execute(
                 f"""
-                SELECT COALESCE(SUM(kind = 'out'), 0), COALESCE(SUM(kind = 'in'), 0)
+                SELECT COUNT(*) FILTER (WHERE kind = 'out'), COUNT(*) FILTER (WHERE kind = 'in')
                 FROM events
                 WHERE {where}
                 """,
@@ -612,9 +609,10 @@ def _remember(bucket: list[str], value: str | None) -> None:
 
 
 def _hostnames(database: Path) -> dict[str, str]:
-    if not database.exists():
+    try:
+        connection = connect(database)
+    except Exception:
         return {}
-    connection = connect(database, readonly=True)
     try:
         return {
             row["server_id"]: row["hostname"] or row["server_id"]
