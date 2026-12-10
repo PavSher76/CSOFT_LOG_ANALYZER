@@ -107,6 +107,9 @@ _HEADER_TZ = re.compile(
     r"^\s*#\s*(?:timezone|time\s*zone|часовой пояс|tz)\s*[:=]\s*(?P<tz>.+?)\s*$",
     re.IGNORECASE,
 )
+# В журнале перевод строки иногда пропадает, и следующая запись прилипает к версии фичи:
+# «NanoCAD_Plus.22.015:58:41 (NANOSOFT) OUT: ...».
+_RECORD_START = re.compile(r"\d{1,2}:\d{2}:\d{2}\s+\(")
 _TZ_LINE = re.compile(
     r"(?:time\s*zone(?:\s+offset)?|timezone|часовой пояс)\s*[:=]\s*(?P<tz>.+?)\s*$",
     re.IGNORECASE,
@@ -161,13 +164,23 @@ def iter_log_files(log_dir: Path) -> list[Path]:
     return found
 
 
+def split_glued(line: str) -> list[str]:
+    """Делит физическую строку на записи FLEXlm, если перевод строки потерялся."""
+    starts = [item.start() for item in _RECORD_START.finditer(line)]
+    if len(starts) <= 1:
+        return [line]
+    chunks: list[str] = []
+    for index, start in enumerate(starts):
+        end = starts[index + 1] if index + 1 < len(starts) else len(line)
+        piece = line[:end] if index == 0 else line[start:end]
+        piece = piece.strip()
+        if piece:
+            chunks.append(piece)
+    return chunks or [line]
+
+
 def parse_log_file(path: Path, override: str | None = None) -> ServerParse:
-    return parse_log_text(
-        read_log_text(path),
-        server_id=path.stem,
-        source_file=path.name,
-        override=override,
-    )
+    return _collect(path.name, path.stem, _iter_records_from_path(path), override)
 
 
 def parse_log_text(
@@ -176,15 +189,178 @@ def parse_log_text(
     source_file: str,
     override: str | None = None,
 ) -> ServerParse:
-    warnings: list[str] = []
-    rows: list[_Row] = []
-    decls: list[tuple[int, TzMatch, str]] = []
-    start_decl: TzMatch | None = None
+    records = _iter_records_from_text(text)
+    return _collect(source_file, server_id, records, override)
 
+
+def open_log_stream(path: Path, override: str | None = None):
+    """Пара (состояние разбора, генератор событий). Состояние полное после конца генератора."""
+    running = _Running(path.name, path.stem, override)
+
+    def generate():
+        yield from _iter_events(running, _iter_records_from_path(path))
+        running.finish()
+
+    return running, generate()
+
+
+def _iter_records_from_text(text: str):
     for line_no, line in enumerate(text.splitlines(), start=1):
         raw = line.rstrip("\r")
         if not raw.strip():
             continue
+        for piece in split_glued(raw):
+            yield line_no, piece
+
+
+def _iter_records_from_path(path: Path):
+    with _open_log(path) as handle:
+        for line_no, line in enumerate(handle, start=1):
+            raw = line.rstrip("\r\n")
+            if not raw.strip():
+                continue
+            for piece in split_glued(raw):
+                yield line_no, piece
+
+
+def _open_log(path: Path):
+    with path.open("rb") as handle:
+        probe = handle.read(262144)
+    if probe.startswith(b"\xff\xfe") or probe.startswith(b"\xfe\xff"):
+        encoding = "utf-16"
+    else:
+        payload = probe[3:] if probe.startswith(b"\xef\xbb\xbf") else probe
+        encoding = "utf-8"
+        try:
+            payload.decode("utf-8")
+        except UnicodeDecodeError:
+            encoding = "cp1251"
+    return path.open("r", encoding=encoding, errors="replace")
+
+
+class _Running:
+    def __init__(self, source_file: str, server_id: str, override: str | None):
+        self.source_file = source_file
+        self.server_id = server_id
+        self.warnings: list[str] = []
+        self.hostname: str | None = None
+        self.start_decl: TzMatch | None = None
+        self.override_match = None
+        self.skipped_date = 0
+        self.skipped_tz = 0
+        self.user_events = 0
+        self.first_msk: str | None = None
+        self.last_msk: str | None = None
+        self.tz_label: str | None = None
+        self.tz_source: str | None = None
+        self.offset_minutes: int | None = None
+        self._offsets: list[int] = []
+        self._sources: list[str] = []
+        self._labels: list[str] = []
+        if override:
+            self.override_match = resolve_tz_label(override)
+            if self.override_match is None:
+                self.warnings.append(f"Пояс из переопределения не распознан: {override}.")
+
+    def note(self, event: LogEvent) -> None:
+        if event.kind not in USER_KINDS:
+            return
+        self.user_events += 1
+        self._offsets.append(event.offset_minutes)
+        self._sources.append(event.tz_source)
+        if event.tz_label:
+            self._labels.append(event.tz_label)
+        if self.first_msk is None or event.ts_msk < self.first_msk:
+            self.first_msk = event.ts_msk
+        if self.last_msk is None or event.ts_msk > self.last_msk:
+            self.last_msk = event.ts_msk
+
+    def finish(self) -> tuple[str | None, str | None, int | None]:
+        if self.skipped_date:
+            self.warnings.append(f"{self.skipped_date} событий без даты пропущены.")
+        if self.skipped_tz:
+            self.warnings.append(
+                f"{self.skipped_tz} событий без часового пояса не приведены к МСК. "
+                "Добавьте пояс в журнал (Start-Date или -datestamp) либо укажите его "
+                f"для {self.source_file} в log_data/timezone_overrides.json."
+            )
+        if self.user_events == 0:
+            self.warnings.append("В файле нет событий выдачи, возврата или отказа.")
+        offset = _mode(self._offsets)
+        source = _mode(self._sources)
+        if len(set(self._offsets)) > 1:
+            listed = ", ".join(format_offset(item) for item in sorted(set(self._offsets)))
+            self.warnings.append(f"В файле несколько смещений ({listed}). Каждое событие переведено по своему.")
+        self.warnings = _collapse_date_warnings(self.warnings)
+        self.tz_label = _display_label(self.start_decl, self._labels, offset, source)
+        self.tz_source = source
+        self.offset_minutes = offset
+        return self.tz_label, self.tz_source, self.offset_minutes
+
+
+def _collect(source_file: str, server_id: str, records, override: str | None) -> ServerParse:
+    running, events = _iterate(source_file, server_id, records, override)
+    label, source, offset = running.finish()
+    return ServerParse(
+        server_id=server_id,
+        source_file=source_file,
+        hostname=running.hostname,
+        tz_label=label,
+        tz_source=source,
+        offset_minutes=offset,
+        warnings=running.warnings,
+        events=events,
+    )
+
+
+def _iterate(source_file: str, server_id: str, records, override: str | None):
+    running = _Running(source_file, server_id, override)
+    events: list[LogEvent] = []
+    for event in _iter_events(running, records):
+        events.append(event)
+    return running, events
+
+
+def _iter_events(running: _Running, records):
+    rows: list[_Row] = []
+    decls: list[tuple[int, TzMatch, str]] = []
+    carry: tuple[TzMatch, str] | None = None
+    segment_cap = 250_000
+
+    def anchors_of(buffer: list[_Row]) -> int:
+        return sum(1 for item in buffer if item.explicit_date is not None and item.tod is not None)
+
+    def flush(*, keep_last: bool, pin: bool = False):
+        nonlocal rows, decls, carry
+        if not rows:
+            return
+        dates, date_warnings = _assign_dates(rows)
+        running.warnings.extend(date_warnings)
+        end = len(rows) - 1 if keep_last and not pin and len(rows) > 1 else len(rows)
+        for event in _events_from(running, rows[:end], dates[:end], decls, carry):
+            running.note(event)
+            yield event
+        prior = [item for item in decls if item[0] < end]
+        if prior:
+            carry = (prior[-1][1], prior[-1][2])
+        if pin:
+            pinned = None
+            for index, row in enumerate(rows):
+                if dates[index] is not None and row.tod is not None:
+                    pinned = _blank(row.line_no, "")
+                    pinned.tod = row.tod
+                    pinned.explicit_date = dates[index]
+            rows = [pinned] if pinned is not None else []
+            decls = []
+        elif keep_last and len(rows) > 1:
+            last_decls = [(0, match, source) for index, match, source in decls if index == len(rows) - 1]
+            rows = [rows[-1]]
+            decls = last_decls
+        else:
+            rows = []
+            decls = []
+
+    for line_no, raw in records:
         header = _HEADER_TZ.match(raw)
         flex = _match_flex(raw)
         if header and flex is None:
@@ -193,51 +369,50 @@ def parse_log_text(
             if match:
                 decls.append((len(rows) - 1, match, "header"))
             else:
-                warnings.append(f"Строка {line_no}: пояс в заголовке не распознан ({header.group('tz')}).")
+                running.warnings.append(f"Строка {line_no}: пояс в заголовке не распознан ({header.group('tz')}).")
             continue
         if flex is None:
             continue
         row, start_match, tz_line = flex
         row.line_no = line_no
         row.raw = raw[:500]
+        if row.hostname_hint:
+            running.hostname = row.hostname_hint
         rows.append(row)
         index = len(rows) - 1
         if start_match:
             decls.append((index, start_match, "start-date"))
-            start_decl = start_match
+            running.start_decl = start_match
         if row.inline:
             decls.append((index, row.inline, "iso"))
         if tz_line:
             decls.append((index, tz_line, "time-zone-line"))
+        if anchors_of(rows) >= 2:
+            yield from flush(keep_last=True)
+        elif len(rows) >= segment_cap and anchors_of(rows) >= 1:
+            yield from flush(keep_last=False, pin=True)
+    yield from flush(keep_last=False)
 
-    dates, date_warnings = _assign_dates(rows)
-    warnings.extend(date_warnings)
 
-    override_match = None
-    if override:
-        override_match = resolve_tz_label(override)
-        if override_match is None:
-            warnings.append(f"Пояс из переопределения не распознан: {override}.")
+def _events_from(running: _Running, rows, dates, decls, carry):
+    kept_kinds = USER_KINDS | {"started", "shutdown"}
 
-    def pick(index: int) -> tuple[TzMatch | None, str | None]:
+    def pick(index: int):
         prior = [item for item in decls if item[0] <= index]
-        chosen = prior[-1] if prior else (decls[0] if decls else None)
-        if chosen:
-            return chosen[1], chosen[2]
-        if override_match:
-            return override_match, "override"
+        if prior:
+            return prior[-1][1], prior[-1][2]
+        if carry:
+            return carry
+        if running.override_match:
+            return running.override_match, "override"
         return None, None
 
-    events: list[LogEvent] = []
-    skipped_date = 0
-    skipped_tz = 0
-    kept_kinds = USER_KINDS | {"started", "shutdown"}
     for index, row in enumerate(rows):
         if row.kind not in kept_kinds:
             continue
         if row.tod is None or dates[index] is None:
             if row.kind in USER_KINDS:
-                skipped_date += 1
+                running.skipped_date += 1
             continue
         if row.inline:
             match, source = row.inline, "iso"
@@ -245,84 +420,64 @@ def parse_log_text(
             match, source = pick(index)
         if match is None or source is None:
             if row.kind in USER_KINDS:
-                skipped_tz += 1
+                running.skipped_tz += 1
             continue
         local = datetime.combine(dates[index], row.tod).replace(tzinfo=match.tz)
         try:
             offset = int(local.utcoffset().total_seconds() // 60)  # type: ignore[union-attr]
         except Exception:
             if row.kind in USER_KINDS:
-                skipped_tz += 1
+                running.skipped_tz += 1
             continue
-        events.append(
-            LogEvent(
-                server_id=server_id,
-                source_file=source_file,
-                line_no=row.line_no,
-                ts_utc=_iso(local.astimezone(timezone.utc)),
-                ts_msk=_iso(local.astimezone(MSK)),
-                ts_local=_iso(local),
-                offset_minutes=offset,
-                tz_label=match.label,
-                tz_source=source,
-                daemon=row.daemon or "",
-                kind=row.kind,
-                feature=row.feature,
-                username=row.username,
-                client_host=row.client_host,
-                count=row.count,
-                reason=row.reason,
-                error_code=row.error_code,
-                raw=row.raw,
-            )
+        yield LogEvent(
+            server_id=running.server_id,
+            source_file=running.source_file,
+            line_no=row.line_no,
+            ts_utc=_iso(local.astimezone(timezone.utc)),
+            ts_msk=_iso(local.astimezone(MSK)),
+            ts_local=_iso(local),
+            offset_minutes=offset,
+            tz_label=match.label,
+            tz_source=source,
+            daemon=row.daemon or "",
+            kind=row.kind,
+            feature=row.feature,
+            username=row.username,
+            client_host=row.client_host,
+            count=row.count,
+            reason=row.reason,
+            error_code=row.error_code,
+            raw=row.raw,
         )
 
-    if skipped_date:
-        warnings.append(f"{skipped_date} событий без даты пропущены.")
-    if skipped_tz:
-        warnings.append(
-            f"{skipped_tz} событий без часового пояса не приведены к МСК. "
-            "Добавьте пояс в журнал (Start-Date или -datestamp) либо укажите его "
-            f"для {source_file} в log_data/timezone_overrides.json."
-        )
-    if not any(event.kind in USER_KINDS for event in events):
-        warnings.append("В файле нет событий выдачи, возврата или отказа.")
 
-    offsets = [event.offset_minutes for event in events if event.kind in USER_KINDS]
-    offset_minutes = _mode(offsets)
-    sources = [event.tz_source for event in events if event.kind in USER_KINDS]
-    tz_source = _mode(sources)
-    tz_label = _display_label(start_decl, events, offset_minutes)
-    if len(set(offsets)) > 1:
-        listed = ", ".join(format_offset(item) for item in sorted(set(offsets)))
-        warnings.append(f"В файле несколько смещений ({listed}). Каждое событие переведено по своему.")
-
-    hostname = None
-    for row in rows:
-        if row.hostname_hint:
-            hostname = row.hostname_hint
-
-    return ServerParse(
-        server_id=server_id,
-        source_file=source_file,
-        hostname=hostname,
-        tz_label=tz_label,
-        tz_source=tz_source,
-        offset_minutes=offset_minutes,
-        warnings=warnings,
-        events=events,
+def _collapse_date_warnings(warnings: list[str]) -> list[str]:
+    mismatches = [item for item in warnings if "не сошлась" in item]
+    if len(mismatches) <= 1:
+        return warnings
+    rest = [item for item in warnings if "не сошлась" not in item]
+    rest.append(
+        f"{len(mismatches)} промежутков между метками даты не сошлись, "
+        "оставлена оценка от предыдущей метки."
     )
+    return rest
 
 
-def _display_label(start_decl: TzMatch | None, events: list[LogEvent], offset: int | None) -> str | None:
-    if start_decl is not None and offset is not None and events:
-        probe = datetime.fromisoformat(events[0].ts_local)
+def _display_label(
+    start_decl: TzMatch | None,
+    labels: list[str],
+    offset: int | None,
+    source: str | None,
+) -> str | None:
+    if start_decl is not None and offset is not None and source == "start-date":
+        return start_decl.label
+    if start_decl is not None and offset is not None and labels:
         try:
+            probe = datetime.now(start_decl.tz)
             if offset_minutes_at(start_decl.tz, probe) == offset:
                 return start_decl.label
         except Exception:
             pass
-    labels = [event.tz_label for event in events if event.kind in USER_KINDS and event.tz_label]
     if labels:
         return _mode(labels)
     if offset is not None:
@@ -540,10 +695,14 @@ def _assign_dates(rows: list[_Row]) -> tuple[list[date | None], list[str]]:
         for index, value in applied.items():
             dates[index] = value
         if not ok and end < count:
-            warnings.append(
-                f"Строки {rows[start].line_no}–{rows[end].line_no}: дата между метками не сошлась, "
-                "оставлена оценка от предыдущей метки."
-            )
+            start_date = dates[start]
+            end_date = dates[end]
+            quiet_gap = rolls == 0 and start_date is not None and end_date is not None and end_date > start_date
+            if not quiet_gap:
+                warnings.append(
+                    f"Строки {rows[start].line_no}–{rows[end].line_no}: дата между метками не сошлась, "
+                    "оставлена оценка от предыдущей метки."
+                )
         if end == count and rolls >= 2:
             warnings.append("После последней метки даты больше одних суток, проверьте хвост файла.")
     return dates, warnings

@@ -173,6 +173,53 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(event.username, "VisunVV")
         self.assertEqual(parsed.hostname, "LIC-TGP")
 
+    def test_glued_line_keeps_timestamp_and_checkout(self):
+        text = "\n".join(
+            [
+                "10:00:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Tue Mar 25 2025 10:00:00 Novosibirsk Standard Time",
+                "23:50:00 (NANOSOFT) OUT: \"F\" a@HOST",
+                "23:52:35 (NANOSOFT) MODELER3D_C3D.22.023:52:35 (NANOSOFT) MODELER3D_C3D.22.0 0:00:08 (lmgrd) TIMESTAMP 3/26/2025",
+                "0:10:00 (NANOSOFT) IN: \"F\" a@host",
+                "0:10:12 (NANOSOFT) TIMESTAMP 3/26/2025",
+            ]
+        )
+        parsed = parse_log_text(text, "nsk", "nsk.log")
+        self.assertFalse(any("не сошлась" in item for item in parsed.warnings), parsed.warnings)
+        checkout = next(item for item in parsed.events if item.kind == "out")
+        checkin = next(item for item in parsed.events if item.kind == "in")
+        self.assertEqual(checkout.ts_local, "2025-03-25T23:50:00+07:00")
+        self.assertEqual(checkin.ts_local, "2025-03-26T00:10:00+07:00")
+        sessions, orphans = build_sessions(parsed.events)
+        self.assertEqual(orphans, {})
+        self.assertEqual(sessions[0].status, "closed")
+
+    def test_return_after_restart_is_not_an_orphan(self):
+        text = "\n".join(
+            [
+                "10:00:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Wed Dec 09 2026 10:00:00 Russian Standard Time",
+                "10:01:00 (csoft) OUT: \"MSCS_Pipe\" ivanov@WS-1",
+                "10:05:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Wed Dec 09 2026 10:05:00 Russian Standard Time",
+                "10:06:00 (csoft) IN: \"MSCS_Pipe\" ivanov@WS-1",
+            ]
+        )
+        parsed = parse_log_text(text, "s", "s.log")
+        sessions, orphans = build_sessions(parsed.events)
+        self.assertEqual(orphans, {})
+        self.assertEqual(sessions[0].status, "interrupted")
+
+    def test_quiet_restart_next_day_keeps_previous_date(self):
+        text = "\n".join(
+            [
+                "14:04:14 (lmgrd) (@lmgrd-SLOG@) Start-Date: Tue Nov 17 2026 14:04:14 Novosibirsk Standard Time",
+                "14:10:00 (csoft) OUT: \"F\" a@h",
+                "15:36:24 (lmgrd) FlexNet Licensing (v11.16.2.0) started on ksl-fs701 (IBM PC) (11/18/2026)",
+            ]
+        )
+        parsed = parse_log_text(text, "nsk", "nsk.log")
+        self.assertFalse(any("не сошлась" in item for item in parsed.warnings), parsed.warnings)
+        checkout = next(item for item in parsed.events if item.kind == "out")
+        self.assertEqual(checkout.ts_local, "2026-11-17T14:10:00+07:00")
+
 
 if __name__ == "__main__":
     unittest.main()

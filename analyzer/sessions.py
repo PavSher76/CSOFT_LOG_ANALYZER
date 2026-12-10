@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 
-from analyzer.models import USER_KINDS, LogEvent, Session
+from analyzer.models import LogEvent, Session
 
 
 def build_sessions(events: list[LogEvent]) -> tuple[list[Session], dict[str, int]]:
@@ -14,37 +14,99 @@ def build_sessions(events: list[LogEvent]) -> tuple[list[Session], dict[str, int
         by_server[event.server_id].append(event)
 
     sessions: list[Session] = []
-    orphans: dict[str, int] = defaultdict(int)
+    orphans: dict[str, int] = {}
     for server_id, server_events in by_server.items():
-        server_events.sort(key=lambda item: item.line_no)
-        last_utc, last_msk = _last_stamp(server_events)
-        open_queues: dict[tuple, list[Session]] = defaultdict(list)
+        server_events.sort(key=lambda item: (item.line_no, item.ts_utc or ""))
+        builder = SessionBuilder()
         for event in server_events:
-            if event.kind == "out":
-                session = _open_session(event)
-                open_queues[_key(event)].append(session)
-                sessions.append(session)
-            elif event.kind == "in":
-                queue = open_queues.get(_key(event))
-                if queue:
-                    _close(queue.pop(0), event, "closed")
-                else:
-                    orphans[server_id] += 1
-            elif event.kind in {"shutdown", "started"}:
-                _interrupt_open(open_queues, event)
-        for queue in open_queues.values():
+            builder.add(event)
+        last_utc, last_msk = _last_stamp(server_events)
+        sessions.extend(builder.finish(last_utc, last_msk))
+        if builder.orphans:
+            orphans[server_id] = builder.orphans
+    return sessions, orphans
+
+
+class SessionBuilder:
+    """Стыкует выдачу и возврат по ходу файла.
+
+    collect=True хранит все сеансы для коротких журналов.
+    collect=False отдаёт сеанс, как только он закрыт, и не копит миллионы выдач.
+    """
+
+    def __init__(self, *, collect: bool = True) -> None:
+        self.collect = collect
+        self.sessions: list[Session] = []
+        self.open_queues: dict[tuple, list[Session]] = defaultdict(list)
+        self.held: dict[tuple, int] = defaultdict(int)
+        self.orphans = 0
+        self._last_utc: str | None = None
+        self._last_msk: str | None = None
+        self._ready: list[Session] = []
+
+    def add(self, event: LogEvent) -> list[Session]:
+        if event.ts_utc and event.ts_msk:
+            self._last_utc = event.ts_utc
+            self._last_msk = event.ts_msk
+        if event.kind == "out":
+            session = _open_session(event)
+            self.open_queues[_key(event)].append(session)
+            if self.collect:
+                self.sessions.append(session)
+        elif event.kind == "in":
+            key = _key(event)
+            queue = self.open_queues.get(key)
+            if queue:
+                session = queue.pop(0)
+                _close(session, event, "closed")
+                if not self.collect:
+                    self._ready.append(session)
+            elif self.held.get(key, 0) > 0:
+                self.held[key] -= 1
+            else:
+                self.orphans += 1
+        elif event.kind in {"shutdown", "started"}:
+            self._interrupt(event)
+        ready = self._ready
+        self._ready = []
+        return ready
+
+    def finish(self, last_utc: str | None = None, last_msk: str | None = None) -> list[Session]:
+        end_utc = last_utc or self._last_utc
+        end_msk = last_msk or self._last_msk
+        for queue in self.open_queues.values():
             for session in queue:
                 session.status = "open"
                 session.end_utc = None
                 session.end_msk = None
-                session.effective_end_utc = last_utc or session.start_utc
-                session.effective_end_msk = last_msk or session.start_msk
+                session.effective_end_utc = end_utc or session.start_utc
+                session.effective_end_msk = end_msk or session.start_msk
                 session.duration_sec = _seconds(session.start_utc, session.effective_end_utc)
-    return sessions, dict(orphans)
+                if not self.collect:
+                    self._ready.append(session)
+            queue.clear()
+        if self.collect:
+            return self.sessions
+        ready = self._ready
+        self._ready = []
+        return ready
+
+    def _interrupt(self, event: LogEvent) -> None:
+        for key, queue in list(self.open_queues.items()):
+            for session in queue:
+                _close(session, event, "interrupted")
+                self.held[key] += 1
+                if not self.collect:
+                    self._ready.append(session)
+            queue.clear()
 
 
 def _key(event: LogEvent) -> tuple:
-    return (event.feature or "", event.username or "", event.client_host or "")
+    return (
+        event.feature or "",
+        (event.username or "").casefold(),
+        (event.client_host or "").casefold(),
+    )
 
 
 def _open_session(event: LogEvent) -> Session:
@@ -72,13 +134,6 @@ def _close(session: Session, event: LogEvent, status: str) -> None:
     session.effective_end_utc = event.ts_utc
     session.effective_end_msk = event.ts_msk
     session.duration_sec = _seconds(session.start_utc, event.ts_utc)
-
-
-def _interrupt_open(open_queues: dict[tuple, list[Session]], event: LogEvent) -> None:
-    for queue in open_queues.values():
-        for session in queue:
-            _close(session, event, "interrupted")
-        queue.clear()
 
 
 def _last_stamp(events: list[LogEvent]) -> tuple[str | None, str | None]:

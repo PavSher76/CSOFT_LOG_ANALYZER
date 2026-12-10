@@ -73,6 +73,28 @@ class CapacityTests(unittest.TestCase):
         self.assertIn("дольше рабочего дня", release["summary"])
         self.assertIn("Перезапуск", release["summary"])
 
+    def test_bounded_capacity_matches_full_scan(self):
+        from analyzer.capacity import _assess_bounded
+
+        full = assess(self.db, query_from_values())
+        bounded = _assess_bounded(self.db, query_from_values())
+        self.assertEqual(bounded["real_denials"], full["real_denials"])
+        self.assertEqual(bounded["access_denials"], full["access_denials"])
+        self.assertEqual(bounded["add_total"], full["add_total"])
+        self.assertEqual(
+            {
+                (item["server_id"], item["feature"]): (item["extra"], item["inferred_pool"], item["capacity_denials"])
+                for item in bounded["features"]
+            },
+            {
+                (item["server_id"], item["feature"]): (item["extra"], item["inferred_pool"], item["capacity_denials"])
+                for item in full["features"]
+            },
+        )
+        self.assertEqual(bounded["release"]["checkins"], full["release"]["checkins"])
+        self.assertEqual(bounded["release"]["interrupted_sessions"], full["release"]["interrupted_sessions"])
+        self.assertEqual(bounded["release"]["workday_sessions"], full["release"]["workday_sessions"])
+
     def test_advise_keeps_computed_facts_and_model_text(self):
         answer = """```json
 {"summary":"Не хватает по одной","real_denials":"три отказа -4","sufficiency":"пул по 2","recommendations":[{"server":"LIC-EKB-02","feature":"MSCS_Pipe","add":1,"text":"добавить одну"}],"release":"держат день","not_a_reason_to_buy":"smirnov HVAC"}
