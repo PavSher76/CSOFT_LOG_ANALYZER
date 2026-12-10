@@ -10,6 +10,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 # Имена поясов Windows, которые lmgrd пишет в Start-Date на серверах CSoft.
 WINDOWS_TO_IANA = {
     "Kaliningrad Standard Time": "Europe/Kaliningrad",
+    # Старые имена Windows до переименования в Russian Standard Time. TZ 2 — Москва, UTC+3.
+    "Russia TZ 1 Standard Time": "Europe/Kaliningrad",
+    "Russia TZ 2 Standard Time": "Europe/Moscow",
     "Russian Standard Time": "Europe/Moscow",
     "Russia Time Zone 3": "Europe/Samara",
     "Ekaterinburg Standard Time": "Asia/Yekaterinburg",

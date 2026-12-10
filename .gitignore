@@ -6,4 +6,14 @@ data/*.sqlite
 data/*.sqlite-*
 .DS_Store
 .env
+log_data/*.log
 .pytest_cache/
+log_data/csoft_flex.log
+log_data/flex_CSoft_701.log
+log_data/flex_CSoft_702.log
+log_data/flex_Nanosoft_701.log
+log_data/flex_Nanosoft_702.log
+log_data/flex_Nanosoft_tgp_lic003.log
+log_data/flex.log
+log_data/flex1.log
+log_data/nanosoft_flex.log

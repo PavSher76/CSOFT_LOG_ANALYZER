@@ -194,5 +194,6 @@ def write_database(
             ],
         )
         connection.commit()
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         connection.close()

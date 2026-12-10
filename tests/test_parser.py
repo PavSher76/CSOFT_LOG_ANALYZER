@@ -157,6 +157,22 @@ class ParserTests(unittest.TestCase):
 
         self.assertEqual(reason_ru(event.reason, event.error_code), "Пользователь или компьютер не в списке доступа")
 
+    def test_russia_tz2_is_moscow(self):
+        text = "\n".join(
+            [
+                "8:58:20 (lmgrd) (@lmgrd-SLOG@) Start-Date: Thu Nov 27 2025 08:58:20 Russia TZ 2 Standard Time",
+                "8:58:21 (lmgrd) FlexNet Licensing (v11.19) started on LIC-TGP (IBM PC) (11/27/2025)",
+                '9:09:12 (CSOFT) DENIED: "ModelStudioCS_Pipeline" VisunVV@TGP-N00103  (Licensed number of users already reached. (-4,342))',
+            ]
+        )
+        parsed = parse_log_text(text, "flex", "flex.log")
+        event = next(item for item in parsed.events if item.kind == "denied")
+        self.assertEqual(event.offset_minutes, 180)
+        self.assertEqual(event.ts_msk, "2025-11-27T09:09:12+03:00")
+        self.assertEqual(event.error_code, "-4")
+        self.assertEqual(event.username, "VisunVV")
+        self.assertEqual(parsed.hostname, "LIC-TGP")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,9 @@ from analyzer.store import connect, write_database
 from analyzer.timezones import MSK, format_offset, msk_relation
 
 _LOCK = threading.Lock()
+# Отчёт держит все обращения в памяти. Два самых больших журнала (сотни мегабайт
+# и миллионы строк) целиком сюда не читаем.
+MAX_LOG_BYTES = 400 * 1024 * 1024
 
 USER_SQL = ("out", "in", "denied", "queued", "unsupported")
 ATTEMPT_KINDS = ("out", "denied", "queued")
@@ -57,6 +60,14 @@ def ingest(log_directory: Path | None = None, database: Path | None = None) -> d
         )
     parsed = []
     for path in files:
+        size = path.stat().st_size
+        if size > MAX_LOG_BYTES:
+            megabytes = size / (1024 * 1024)
+            warnings.append(
+                f"{path.name}: {megabytes:.0f} МБ, файл не разобран целиком. "
+                "Сводка пока хранит каждое обращение в памяти и не тянет журналы больше 400 МБ."
+            )
+            continue
         try:
             parsed.append(parse_log_file(path, override=overrides.get(path.name)))
         except Exception as exc:  # noqa: BLE001 — один битый файл не должен гасить остальные
