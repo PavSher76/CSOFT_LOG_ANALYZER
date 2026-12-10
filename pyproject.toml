@@ -1,0 +1,20 @@
+[project]
+name = "csoft-log-analyzer"
+version = "1.0.0"
+description = "Консолидация и анализ логов серверов лицензий Model Studio"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn>=0.32.0",
+  "tzdata>=2024.2",
+]
+
+[project.scripts]
+csoft-logs = "analyzer.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["analyzer*"]
+
+[tool.setuptools.package-data]
+analyzer = ["static/*"]

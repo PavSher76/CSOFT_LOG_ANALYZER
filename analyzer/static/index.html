@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Лицензии Model Studio</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="mark">МСК</span>
+      <div>
+        <p class="eyebrow">Model Studio · серверы лицензий</p>
+        <h1>Сводка обращений</h1>
+      </div>
+    </div>
+    <div class="top-actions">
+      <p id="generated" class="quiet"></p>
+      <button id="reload" type="button">Перечитать журналы</button>
+      <a id="export" class="button" href="/api/export.csv">Экспорт CSV</a>
+    </div>
+  </header>
+  <main>
+    <p id="demo" class="note" hidden></p>
+    <p id="warnings" class="banner" hidden></p>
+    <section>
+      <div class="section-head">
+        <h2>Серверы</h2>
+        <button id="all-servers" type="button" class="text">Все серверы</button>
+      </div>
+      <div id="servers" class="servers"></div>
+    </section>
+    <section class="filters" aria-label="Период и отбор">
+      <label>С, МСК <input id="from" type="datetime-local"></label>
+      <label>По, МСК <input id="to" type="datetime-local"></label>
+      <label>Фича
+        <select id="feature">
+          <option value="">Все фичи</option>
+        </select>
+      </label>
+      <label class="grow">Пользователь или компьютер
+        <input id="user" type="search" placeholder="ivanov или ПК-12" autocomplete="off">
+      </label>
+    </section>
+    <section id="kpis" class="kpis" aria-live="polite"></section>
+    <section class="charts">
+      <article class="card">
+        <h2>Обращения по времени</h2>
+        <p class="quiet">Час на оси — московский, независимо от пояса сервера.</p>
+        <div id="chart-requests"></div>
+      </article>
+      <article class="card">
+        <h2>Одновременно выданные лицензии</h2>
+        <p class="quiet">Считается по парам «выдача — возврат». Отказ лицензию не занимает.</p>
+        <div id="chart-concurrent"></div>
+      </article>
+    </section>
+    <section class="card">
+      <div class="section-head">
+        <h2>Достаточность лицензий</h2>
+        <button id="advise" type="button">Оценка Ollama</button>
+      </div>
+      <p class="quiet">Реальный отказ — исчерпание мест (код -4) и очередь на ту же лицензию. Отказ по списку доступа новыми лицензиями не снимается. Цифры посчитаны по журналу. Кнопка просит локальную модель связать их: кому не хватило, сколько добавить на сервере и кто долго не отдаёт лицензию.</p>
+      <p id="llm-status" class="quiet"></p>
+      <div id="capacity"></div>
+      <div id="advice" class="advice" hidden></div>
+    </section>
+    <section class="card">
+      <h2>Пользователи</h2>
+      <div class="table-wrap" id="users"></div>
+    </section>
+    <section class="card">
+      <h2>Отказы</h2>
+      <div class="table-wrap" id="denials"></div>
+    </section>
+    <section class="card">
+      <h2>Сеансы</h2>
+      <p class="quiet">Сеанс связывает выдачу и следующий возврат той же фичи, пользователя и компьютера на одном сервере. Если сервер перезапустился раньше возврата, сеанс помечен как прерванный.</p>
+      <div class="table-wrap" id="sessions"></div>
+    </section>
+  </main>
+  <div id="drawer" class="drawer" hidden>
+    <div class="drawer-card" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <div class="drawer-head">
+        <h2 id="drawer-title"></h2>
+        <button id="drawer-close" type="button">Закрыть</button>
+      </div>
+      <div id="drawer-body"></div>
+    </div>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

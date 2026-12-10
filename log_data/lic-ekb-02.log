@@ -1,0 +1,20 @@
+# Демонстрационный журнал. Замените этот файл реальным flex.log сервера лицензий.
+ 9:00:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Tue Dec 08 2026 09:00:00 Ekaterinburg Standard Time
+ 9:00:01 (lmgrd) FlexNet Licensing (v11.19.4.0 build 300000 x64_n6) started on LIC-EKB-02 (IBM PC) (12/8/2026)
+ 9:00:02 (lmgrd) Copyright (c) 1988-2024 Flexera Software LLC. All Rights Reserved.
+ 9:00:03 (lmgrd) License file(s): C:\Program Files\CSoft\CSoft License Server\licenses\modelstudio.lic
+ 9:00:04 (lmgrd) lmgrd tcp-port 27000
+ 9:00:05 (lmgrd) Started csoft (pid 2204)
+ 9:00:06 (csoft) Server started on LIC-EKB-02 for: MSCS_Pipe MSCS_Cable MSCS_Building
+ 9:02:00 (csoft) OUT: "MSCS_Pipe" ivanov@WS-EKB-01
+ 9:10:00 (csoft) OUT: "MSCS_Pipe" orlova@WS-EKB-04
+ 9:11:30 (csoft) DENIED: "MSCS_Pipe" sokolov@WS-EKB-09 (Licensed number of users already reached. (-4,342))
+15:05:00 (csoft) TIMESTAMP 12/8/2026
+18:00:00 (csoft) IN: "MSCS_Pipe" orlova@WS-EKB-04
+18:05:00 (csoft) IN: "MSCS_Pipe" ivanov@WS-EKB-01
+11:00:00 (csoft) OUT: "MSCS_Building" ivanov@WS-EKB-01
+13:30:00 (csoft) IN: "MSCS_Building" ivanov@WS-EKB-01
+16:10:00 (csoft) TIMESTAMP 12/9/2026
+23:40:00 (csoft) OUT: "MSCS_Cable" petrova@WS-EKB-03
+ 0:25:00 (csoft) IN: "MSCS_Cable" petrova@WS-EKB-03
+ 4:15:00 (csoft) TIMESTAMP 12/10/2026
