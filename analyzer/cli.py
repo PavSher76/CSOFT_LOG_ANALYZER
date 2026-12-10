@@ -6,6 +6,7 @@ import argparse
 import sys
 
 from analyzer import __version__
+from analyzer.envfile import load_dotenv, server_port
 from analyzer.paths import db_path
 from analyzer.advice import advise
 from analyzer.capacity import assess
@@ -21,6 +22,7 @@ from analyzer.service import (
 
 
 def main(argv: list[str] | None = None) -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser(
         prog="python -m analyzer",
         description="Консолидация журналов серверов лицензий Model Studio и перевод времени в МСК.",
@@ -38,7 +40,7 @@ def main(argv: list[str] | None = None) -> None:
 
     serve = commands.add_parser("serve", help="Открыть отчёт в браузере")
     serve.add_argument("--host", default="127.0.0.1")
-    serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--port", type=int, default=None, help="Порт отчёта. По умолчанию PORT из .env")
 
     args = parser.parse_args(argv)
     command = args.command or "serve"
@@ -166,8 +168,9 @@ def _serve(args: argparse.Namespace) -> None:
 
     from analyzer.web import app
 
-    print(f"Отчёт: http://{args.host}:{args.port}")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    port = args.port if args.port is not None else server_port()
+    print(f"Отчёт: http://{args.host}:{port}")
+    uvicorn.run(app, host=args.host, port=port, log_level="info")
 
 
 if __name__ == "__main__":
