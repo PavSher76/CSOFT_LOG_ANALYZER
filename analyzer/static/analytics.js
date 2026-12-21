@@ -8,6 +8,7 @@ const state = {
   meta: null, report: null, denials: null, lifecycle: null, pools: null,
   request: null, serverNames: {}, exactUser: null, ready: false, period: "month",
   tab: "overview", llmJob: null, userSort: { key: "attempts", dir: "desc" },
+  rankOffset: 0, eventOffset: 0, heatWeekday: null, heatHour: null,
 };
 
 function el(tag, className = "", content = "") {
@@ -68,7 +69,7 @@ function restore() {
   if (query.get("user")) $("user").value = query.get("user");
   if (query.get("exact")) { state.exactUser = query.get("exact"); $("user").value = query.get("exact"); }
   if (query.get("denial_class")) $("denial-class").value = query.get("denial_class");
-  if (query.get("from") || query.get("to")) state.period = query.get("period") || "custom";
+  if (!query.get("period") && (query.get("from") || query.get("to"))) state.period = "custom";
 }
 function markPeriod(period) {
   document.querySelectorAll("[data-period]").forEach((button) => {
@@ -176,6 +177,15 @@ function renderHeatmap(target, rows, key, denialMode) {
       cell.style.setProperty("--cell", "color-mix(in srgb, " + (denialMode ? "#c05242" : "#24765c") + " " + Math.round(intensity * 100) + "%, #edf2eb)");
       cell.title = weekday + ", " + String(hour).padStart(2, "0") + ":00 · " + format(value) + (denialMode ? " · доля " + rate.format(row.denial_rate || 0) : "");
       cell.tabIndex = value ? 0 : -1;
+      if (value) {
+        cell.addEventListener("click", () => {
+          state.heatWeekday = index + 1;
+          state.heatHour = hour;
+          state.eventOffset = 0;
+          showTab("denials");
+          loadEvents();
+        });
+      }
       grid.append(cell);
     }
   });
@@ -319,6 +329,13 @@ function renderDenials(report) {
   }));
 }
 function renderEvents(payload) {
+  const total = payload.total || 0;
+  const offset = payload.offset || 0;
+  const limit = payload.limit || 50;
+  $("events-page").textContent = total ? (offset + 1) + "–" + Math.min(offset + limit, total) + " из " + format(total) : "Нет записей";
+  $("events-caption").textContent = state.heatWeekday
+    ? "Интервал: " + weekdays[state.heatWeekday - 1] + ", " + String(state.heatHour).padStart(2, "0") + ":00 МСК"
+    : "Детализация с исходной позицией";
   tableFrom($("denial-events"), payload.events || [], [
     { label: "Время МСК", value: (row) => row.ts_msk || "—" },
     { label: "Сервер", value: (row) => row.server_id },
@@ -347,6 +364,13 @@ function renderLifecycle(report) {
     { label: "Качество", value: (row) => row.quality },
     { label: "Выводы о длительности", value: (row) => row.hold_conclusions_allowed ? "допустимы" : "ограничены" },
   ]);
+  const off = report.offhours || {};
+  $("life-offhours").replaceChildren(
+    metric("Выходные выдачи", format(off.weekend_checkouts), "Суббота и воскресенье, МСК"),
+    metric("Вне рабочего времени", format(off.outside_work_checkouts), "Окно " + format(off.work_start) + ":00–" + format(off.work_end) + ":00"),
+    metric("Длительные удержания", format((report.sessions || {}).long_holds), "Порог " + format((report.settings || {}).long_hold_hours) + " ч"),
+    metric("P90", duration((report.sessions || {}).p90_seconds), "Закрытые сеансы периода")
+  );
   tableFrom($("holders"), report.holders || [], [
     { label: "Сервер", value: (row) => row.server_id },
     { label: "Фича", value: (row) => row.feature || "—" },
@@ -377,8 +401,13 @@ function renderLlm(payload) {
   if (!report || !report.result) return empty($("llm-report"), "Нажмите «Глубокий анализ LLM», чтобы сформировать отчёт по текущему периоду.");
   const body = report.result.report || {};
   const wrap = el("div", "llm-body");
+  const textOf = (value) => {
+    if (value == null || value === "") return "—";
+    if (typeof value === "string") return value;
+    return JSON.stringify(value, null, 2);
+  };
   [["summary", "Резюме"], ["denials", "Причины отказов"], ["pools", "Пулы"], ["lifecycle", "Возвраты"], ["management", "Управление"], ["confidence", "Достоверность"]].forEach(([key, title]) => {
-    wrap.append(el("h3", "", title), el("p", "", body[key] || "—"));
+    wrap.append(el("h3", "", title), el("p", "", textOf(body[key])));
   });
   (body.recommendations || []).forEach((item) => wrap.append(el("p", "", "[" + (item.priority || "") + "] " + (item.action || ""))));
   $("llm-report").replaceChildren(wrap);
@@ -390,6 +419,35 @@ function showTab(tab) {
   document.querySelectorAll(".tab-panel").forEach((panel) => { panel.hidden = panel.id !== "tab-" + tab; });
   persist();
 }
+function blockError(target, error) {
+  if (!target) return;
+  empty(target, error.message || "Блок недоступен.");
+}
+function eventsQuery() {
+  const query = params();
+  query.set("kind", "denied");
+  query.set("limit", "50");
+  query.set("offset", String(state.eventOffset || 0));
+  if (state.heatWeekday) query.set("weekday", String(state.heatWeekday));
+  if (state.heatHour != null) query.set("hour", String(state.heatHour));
+  return query.toString();
+}
+async function loadEvents(signal) {
+  const payload = await requestJson("/api/analytics/events?" + eventsQuery(), signal);
+  renderEvents(payload);
+}
+async function loadRanking(signal) {
+  const query = params();
+  query.set("kind", $("rank-kind").value);
+  query.set("sort", $("rank-sort").value);
+  query.set("limit", "50");
+  query.set("offset", String(state.rankOffset || 0));
+  const payload = await requestJson("/api/analytics/ranking?" + query.toString(), signal);
+  ranking($("rank-full"), payload.rows || [], $("rank-kind").value === "users" ? "user" : ($("rank-kind").value === "servers" ? "server" : "feature"));
+  const total = payload.total || 0;
+  const offset = payload.offset || 0;
+  $("rank-page").textContent = total ? (offset + 1) + "–" + Math.min(offset + (payload.limit || 50), total) + " из " + format(total) : "Нет строк";
+}
 async function loadAll() {
   if (!state.ready) return;
   state.request?.abort();
@@ -397,34 +455,24 @@ async function loadAll() {
   state.request = controller;
   const query = params().toString();
   persist();
+  state.rankOffset = 0;
   $("notice").hidden = true;
   $("export").href = "/api/export.csv?" + query;
   $("export-summary").href = "/api/export/summary.csv?" + query;
-  try {
-    const overview = await requestJson("/api/analytics?" + query, controller.signal);
-    if (state.request !== controller) return;
-    renderOverview(overview);
-    const [denials, events, lifecycle, pools, llm] = await Promise.all([
-      requestJson("/api/analytics/denials?" + query, controller.signal),
-      requestJson("/api/analytics/events?" + query + "&kind=denied&limit=50", controller.signal),
-      requestJson("/api/analytics/lifecycle?" + query, controller.signal),
-      requestJson("/api/analytics/pools?" + query, controller.signal),
-      requestJson("/api/llm/report?" + query, controller.signal),
-    ]);
-    if (state.request !== controller) return;
-    renderDenials(denials);
-    renderEvents(events);
-    renderLifecycle(lifecycle);
-    renderPools(pools);
-    renderLlm(llm);
-  } catch (error) {
-    if (error.name === "AbortError" || state.request !== controller) return;
-    $("notice").textContent = error.message + ". Попробуйте применить фильтры повторно.";
-    $("notice").hidden = false;
-  }
+  $("status-line").textContent = "Загрузка блоков отчёта…";
+  const jobs = [
+    requestJson("/api/analytics?" + query, controller.signal).then(renderOverview).catch((error) => { if (error.name !== "AbortError") blockError($("metrics"), error); }),
+    requestJson("/api/analytics/denials?" + query, controller.signal).then(renderDenials).catch((error) => { if (error.name !== "AbortError") blockError($("denial-classes"), error); }),
+    loadEvents(controller.signal).catch((error) => { if (error.name !== "AbortError") blockError($("denial-events"), error); }),
+    requestJson("/api/analytics/lifecycle?" + query, controller.signal).then(renderLifecycle).catch((error) => { if (error.name !== "AbortError") blockError($("life-metrics"), error); }),
+    requestJson("/api/analytics/pools?" + query, controller.signal).then(renderPools).catch((error) => { if (error.name !== "AbortError") blockError($("pools-table"), error); }),
+    requestJson("/api/llm/report?" + query, controller.signal).then(renderLlm).catch((error) => { if (error.name !== "AbortError") $("llm-status").textContent = error.message; }),
+    loadRanking(controller.signal).catch((error) => { if (error.name !== "AbortError") blockError($("rank-full"), error); }),
+  ];
+  await Promise.allSettled(jobs);
 }
 async function pollLlm(id, signal) {
-  for (let step = 0; step < 90; step++) {
+  for (let step = 0; step < 160; step++) {
     const payload = await requestJson("/api/llm/report/" + id, signal);
     if (payload.status !== "running") return payload;
     await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -457,11 +505,26 @@ async function init() {
     $("notice").hidden = false;
   }
 }
-$("filters").addEventListener("submit", (event) => { event.preventDefault(); state.period = "custom"; markPeriod(""); loadAll(); });
+$("filters").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const period = state.report && state.report.period;
+  const datesChanged = !period || $("from").value !== (period.from_day || "") || $("to").value !== (period.to_day || "");
+  if (datesChanged) {
+    state.period = "custom";
+    markPeriod("");
+  }
+  state.heatWeekday = null;
+  state.heatHour = null;
+  state.eventOffset = 0;
+  loadAll();
+});
 document.querySelectorAll("[data-period]").forEach((button) => button.addEventListener("click", () => {
   state.period = button.dataset.period;
   $("from").value = "";
   $("to").value = "";
+  state.heatWeekday = null;
+  state.heatHour = null;
+  state.eventOffset = 0;
   markPeriod(state.period);
   loadAll();
 }));
@@ -471,8 +534,17 @@ $("reset").addEventListener("click", () => {
   state.period = "month";
   for (const id of ["server", "feature", "user", "from", "to", "denial-class"]) $(id).value = "";
   markPeriod("month");
+  state.heatWeekday = null;
+  state.heatHour = null;
+  state.eventOffset = 0;
   loadAll();
 });
+$("rank-kind").addEventListener("change", () => { state.rankOffset = 0; loadRanking(); });
+$("rank-sort").addEventListener("change", () => { state.rankOffset = 0; loadRanking(); });
+$("rank-prev").addEventListener("click", () => { state.rankOffset = Math.max(0, state.rankOffset - 50); loadRanking(); });
+$("rank-next").addEventListener("click", () => { state.rankOffset += 50; loadRanking(); });
+$("events-prev").addEventListener("click", () => { state.eventOffset = Math.max(0, state.eventOffset - 50); loadEvents(); });
+$("events-next").addEventListener("click", () => { state.eventOffset += 50; loadEvents(); });
 $("user").addEventListener("input", () => { state.exactUser = null; });
 $("heat-metric").addEventListener("change", () => { if (state.report) renderHeatmap($("heatmap"), state.report.heatmap || [], $("heat-metric").value, false); });
 $("llm-run").addEventListener("click", async () => {

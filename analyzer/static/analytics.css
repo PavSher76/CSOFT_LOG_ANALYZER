@@ -118,6 +118,7 @@ tr:last-child td { border-bottom: 0; }
 .session-summary > div { background: #f3f6f2; padding: 10px 12px; border-radius: 7px; }
 .session-summary strong { display: block; font-size: 20px; letter-spacing: -.02em; }
 .empty { padding: 28px 8px; color: var(--muted); text-align: center; font-size: 13px; }
+.pager { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
 footer { margin-top: 22px; color: var(--muted); font-size: 11px; text-align: center; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @media (max-width: 1100px) { .sidebar { width: 180px; padding-inline: 12px; } main { margin-left: 180px; } .fields { grid-template-columns: repeat(3, minmax(0, 1fr)); } .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .two-col { grid-template-columns: 1fr; } }

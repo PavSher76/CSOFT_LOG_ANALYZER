@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from analyzer.analytics import analytics
+from analyzer.analytics import analytics, ranking_page
 from analyzer.deep_advice import fact_pack, validate_report
 from analyzer.demo_data import write_demo
 from analyzer.flexcodes import classify_denial
@@ -92,6 +92,11 @@ class ReportTests(unittest.TestCase):
         month = analytics(None, query_from_values(period="month"))
         self.assertEqual(month["period"]["period"], "month")
         self.assertEqual(month["totals"]["attempts"], 16)
+        filtered = analytics(None, query_from_values(denial_class="capacity"))
+        self.assertEqual(filtered["totals"]["attempts"], 15)
+        self.assertEqual(filtered["totals"]["denials"], 3)
+        self.assertEqual(filtered["totals"]["checkouts"], 11)
+        self.assertEqual(filtered["totals"]["denial_rate_scope"], "class_of_attempts")
 
     def test_lifecycle_separates_events_and_sessions(self):
         write_demo(self.logs)
@@ -119,6 +124,14 @@ class ReportTests(unittest.TestCase):
         life = lifecycle_report(None, query_from_values())
         self.assertEqual(life["events"]["issued"], 2)
         self.assertEqual(life["events"]["returned"], 1)
+
+    def test_ranking_page_sorts_by_denial_rate(self):
+        write_demo(self.logs)
+        load_demo(self.logs)
+        page = ranking_page(None, query_from_values(), kind="features", sort="rate", limit=10)
+        self.assertGreaterEqual(page["total"], 1)
+        rates = [row["denial_rate"] for row in page["rows"]]
+        self.assertEqual(rates, sorted(rates, reverse=True))
 
 
 class LlmValidationTests(unittest.TestCase):
@@ -156,6 +169,11 @@ class LlmValidationTests(unittest.TestCase):
         checked = validate_report(bad, self.pack)
         self.assertFalse(checked["ok"])
         self.assertTrue(checked["issues"])
+        dated = dict(bad)
+        dated["summary"] = "Период 2026-11-09 — 2026-12-08, отказов 4"
+        dated["recommendations"] = []
+        allowed = validate_report(dated, self.pack)
+        self.assertNotIn("Неподтверждённое число 2026", allowed["issues"])
 
     def test_missing_model_keeps_facts(self):
         from analyzer.deep_advice import latest_report

@@ -58,12 +58,27 @@ def pools_report(database, query: Query) -> dict:
     return payload
 
 
-def event_page(database, query: Query, *, kind: str | None = None, limit: int = 50, offset: int = 0) -> dict:
+def event_page(
+    database,
+    query: Query,
+    *,
+    kind: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    weekday: int | None = None,
+    hour: int | None = None,
+) -> dict:
     query, period = apply_period(query)
     where, args = _event_where(query)
     if kind:
         where += " AND kind = %s"
         args = [*args, kind]
+    if weekday:
+        where += " AND EXTRACT(ISODOW FROM LEFT(ts_msk, 19)::timestamp) = %s"
+        args = [*args, int(weekday)]
+    if hour is not None and hour != "":
+        where += " AND EXTRACT(HOUR FROM LEFT(ts_msk, 19)::timestamp) = %s"
+        args = [*args, int(hour)]
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
     connection = connect(database, readonly=True)
@@ -108,49 +123,59 @@ def _denial_report(database, query: Query, period: dict) -> dict:
     connection = connect(database, readonly=True)
     try:
         connection.execute("SET statement_timeout = '120s'")
-        totals = connection.execute(
-            f"""
-            SELECT COUNT(*) FILTER (WHERE kind IN ('out', 'denied', 'queued')) AS attempts,
-                   COUNT(*) FILTER (WHERE kind = 'denied') AS denials,
-                   COUNT(*) FILTER (WHERE kind = 'unsupported') AS unsupported,
-                   COUNT(*) FILTER (WHERE kind = 'queued') AS queued
-            FROM events WHERE {where}
-            """,
-            args,
-        ).fetchone()
         class_sql = denial_class_sql()
         classes = []
         use_daily = not query.user and not query.exact
+        daily_sql, daily_args = daily_where(query, table="event_daily")
         if use_daily:
-            daily_sql, daily_args = daily_where(query, table="event_daily")
-            class_rows = list(connection.execute(
+            totals = connection.execute(
                 f"""
-                SELECT denial_class AS class,
-                       COALESCE(SUM(events), 0) AS events,
-                       COUNT(DISTINCT server_id) AS servers,
-                       COUNT(DISTINCT NULLIF(feature, '')) AS features
-                FROM event_daily WHERE {daily_sql} AND kind = 'denied'
-                GROUP BY 1 ORDER BY events DESC, class
+                SELECT COALESCE(SUM(events) FILTER (WHERE kind IN ('out', 'denied', 'queued')), 0) AS attempts,
+                       COALESCE(SUM(events) FILTER (WHERE kind = 'denied'), 0) AS denials,
+                       COALESCE(SUM(events) FILTER (WHERE kind = 'unsupported'), 0) AS unsupported,
+                       COALESCE(SUM(events) FILTER (WHERE kind = 'queued'), 0) AS queued
+                FROM event_daily WHERE {daily_sql}
                 """,
                 daily_args,
-            ))
-            user_sql, user_args = daily_where(query, table="user_daily")
-            class_users = {
-                row["class"]: row["users"]
+            ).fetchone()
+            class_rows = [
+                {**dict(row), "users": None}
                 for row in connection.execute(
                     f"""
-                    SELECT {class_sql} AS class, COUNT(DISTINCT NULLIF(username_fold, '')) AS users
-                    FROM events WHERE {where} AND kind = 'denied'
-                    GROUP BY 1
+                    SELECT denial_class AS class,
+                           COALESCE(SUM(events), 0) AS events,
+                           COUNT(DISTINCT server_id) AS servers,
+                           COUNT(DISTINCT NULLIF(feature, '')) AS features
+                    FROM event_daily WHERE {daily_sql} AND kind = 'denied'
+                    GROUP BY 1 ORDER BY events DESC, class
                     """,
-                    args,
+                    daily_args,
                 )
-            }
-            class_rows = [
-                {**dict(row), "users": class_users.get(row["class"], 0)}
-                for row in class_rows
             ]
+            if int(totals["denials"] or 0) <= 400000:
+                class_users = {
+                    row["class"]: row["users"]
+                    for row in connection.execute(
+                        f"""
+                        SELECT {class_sql} AS class, COUNT(DISTINCT NULLIF(username_fold, '')) AS users
+                        FROM events WHERE {where} AND kind = 'denied'
+                        GROUP BY 1
+                        """,
+                        args,
+                    )
+                }
+                class_rows = [{**row, "users": class_users.get(row["class"], 0)} for row in class_rows]
         else:
+            totals = connection.execute(
+                f"""
+                SELECT COUNT(*) FILTER (WHERE kind IN ('out', 'denied', 'queued')) AS attempts,
+                       COUNT(*) FILTER (WHERE kind = 'denied') AS denials,
+                       COUNT(*) FILTER (WHERE kind = 'unsupported') AS unsupported,
+                       COUNT(*) FILTER (WHERE kind = 'queued') AS queued
+                FROM events WHERE {where}
+                """,
+                args,
+            ).fetchone()
             class_rows = list(connection.execute(
                 f"""
                 SELECT {class_sql} AS class,
@@ -178,70 +203,122 @@ def _denial_report(database, query: Query, period: dict) -> dict:
             })
         class_sum = sum(item["events"] for item in classes)
         codes = []
-        for row in connection.execute(
-            f"""
-            SELECT COALESCE(NULLIF(error_code, ''), '') AS code,
-                   {class_sql} AS class,
-                   COUNT(*) AS events,
-                   MIN(reason) AS sample_reason
-            FROM events WHERE {where} AND kind = 'denied'
-            GROUP BY 1, 2 ORDER BY events DESC, code
-            """,
-            args,
-        ):
-            classified = classify_denial(row["sample_reason"], row["code"])
-            codes.append({
-                "code": row["code"],
-                "class": row["class"],
-                "label": classified["reason_ru"] or reason_ru(row["sample_reason"], row["code"]) or "Код отсутствует",
-                "events": row["events"],
-                "sample_reason": row["sample_reason"],
-            })
-        unsupported = [
-            dict(row)
-            for row in connection.execute(
+        if use_daily:
+            code_rows = connection.execute(
                 f"""
-                SELECT COALESCE(NULLIF(feature, ''), '') AS feature,
-                       COALESCE(NULLIF(reason, ''), '') AS reason,
+                SELECT error_code AS code, denial_class AS class, COALESCE(SUM(events), 0) AS events
+                FROM event_daily WHERE {daily_sql} AND kind = 'denied'
+                GROUP BY 1, 2 ORDER BY events DESC, code
+                """,
+                daily_args,
+            )
+        else:
+            code_rows = connection.execute(
+                f"""
+                SELECT COALESCE(NULLIF(error_code, ''), '') AS code,
+                       {class_sql} AS class,
                        COUNT(*) AS events,
-                       COUNT(DISTINCT NULLIF(username_fold, '')) AS users
-                FROM events WHERE {where} AND kind = 'unsupported'
-                GROUP BY 1, 2 ORDER BY events DESC LIMIT 30
+                       MIN(reason) AS sample_reason
+                FROM events WHERE {where} AND kind = 'denied'
+                GROUP BY 1, 2 ORDER BY events DESC, code
                 """,
                 args,
             )
-        ]
-        matrix = [
-            dict(row)
-            for row in connection.execute(
-                f"""
-                SELECT server_id, COALESCE(feature, '') AS feature,
-                       COUNT(*) FILTER (WHERE kind IN ('out', 'denied', 'queued')) AS attempts,
-                       COUNT(*) FILTER (WHERE kind = 'denied') AS denials,
-                       COUNT(*) FILTER (WHERE kind = 'out') AS checkouts,
-                       COUNT(DISTINCT NULLIF(username_fold, '')) FILTER (WHERE kind = 'denied') AS denied_users
-                FROM events WHERE {pool_where}
-                GROUP BY 1, 2
-                HAVING COUNT(*) FILTER (WHERE kind = 'denied') > 0
-                ORDER BY denials DESC, server_id, feature
-                LIMIT 80
-                """,
-                pool_args,
-            )
-        ]
-        for row in matrix:
-            row["denial_rate"] = row["denials"] / row["attempts"] if row["attempts"] else 0
-        trend = [
-            dict(row)
-            for row in connection.execute(
-                f"""
-                SELECT LEFT(ts_msk, 10) AS day, {class_sql} AS class, COUNT(*) AS events
-                FROM events WHERE {where} AND kind = 'denied' AND ts_msk IS NOT NULL
-                GROUP BY 1, 2 ORDER BY 1, 2
-                """,
-                args,
-            )
-        ]
+        for row in code_rows:
+            item = dict(row)
+            classified = classify_denial(item.get("sample_reason"), item["code"])
+            codes.append({
+                "code": item["code"],
+                "class": item["class"],
+                "label": classified["reason_ru"] or reason_ru(item.get("sample_reason"), item["code"]) or "Код отсутствует",
+                "events": item["events"],
+                "sample_reason": item.get("sample_reason"),
+            })
+        if use_daily:
+            unsupported = [
+                dict(row)
+                for row in connection.execute(
+                    f"""
+                    SELECT feature, '' AS reason, COALESCE(SUM(events), 0) AS events, NULL AS users
+                    FROM event_daily WHERE {daily_sql} AND kind = 'unsupported'
+                    GROUP BY 1 ORDER BY events DESC LIMIT 30
+                    """,
+                    daily_args,
+                )
+            ]
+            matrix = [
+                dict(row)
+                for row in connection.execute(
+                    f"""
+                    SELECT server_id, feature,
+                           COALESCE(SUM(events) FILTER (WHERE kind IN ('out', 'denied', 'queued')), 0) AS attempts,
+                           COALESCE(SUM(events) FILTER (WHERE kind = 'denied'), 0) AS denials,
+                           COALESCE(SUM(events) FILTER (WHERE kind = 'out'), 0) AS checkouts,
+                           NULL AS denied_users
+                    FROM event_daily WHERE {daily_sql}
+                    GROUP BY 1, 2
+                    HAVING COALESCE(SUM(events) FILTER (WHERE kind = 'denied'), 0) > 0
+                    ORDER BY denials DESC, server_id, feature
+                    LIMIT 80
+                    """,
+                    daily_args,
+                )
+            ]
+            trend = [
+                dict(row)
+                for row in connection.execute(
+                    f"""
+                    SELECT day::text AS day, denial_class AS class, COALESCE(SUM(events), 0) AS events
+                    FROM event_daily WHERE {daily_sql} AND kind = 'denied'
+                    GROUP BY 1, 2 ORDER BY 1, 2
+                    """,
+                    daily_args,
+                )
+            ]
+        else:
+            unsupported = [
+                dict(row)
+                for row in connection.execute(
+                    f"""
+                    SELECT COALESCE(NULLIF(feature, ''), '') AS feature,
+                           COALESCE(NULLIF(reason, ''), '') AS reason,
+                           COUNT(*) AS events,
+                           COUNT(DISTINCT NULLIF(username_fold, '')) AS users
+                    FROM events WHERE {where} AND kind = 'unsupported'
+                    GROUP BY 1, 2 ORDER BY events DESC LIMIT 30
+                    """,
+                    args,
+                )
+            ]
+            matrix = [
+                dict(row)
+                for row in connection.execute(
+                    f"""
+                    SELECT server_id, COALESCE(feature, '') AS feature,
+                           COUNT(*) FILTER (WHERE kind IN ('out', 'denied', 'queued')) AS attempts,
+                           COUNT(*) FILTER (WHERE kind = 'denied') AS denials,
+                           COUNT(*) FILTER (WHERE kind = 'out') AS checkouts,
+                           COUNT(DISTINCT NULLIF(username_fold, '')) FILTER (WHERE kind = 'denied') AS denied_users
+                    FROM events WHERE {pool_where}
+                    GROUP BY 1, 2
+                    HAVING COUNT(*) FILTER (WHERE kind = 'denied') > 0
+                    ORDER BY denials DESC, server_id, feature
+                    LIMIT 80
+                    """,
+                    pool_args,
+                )
+            ]
+            trend = [
+                dict(row)
+                for row in connection.execute(
+                    f"""
+                    SELECT LEFT(ts_msk, 10) AS day, {class_sql} AS class, COUNT(*) AS events
+                    FROM events WHERE {where} AND kind = 'denied' AND ts_msk IS NOT NULL
+                    GROUP BY 1, 2 ORDER BY 1, 2
+                    """,
+                    args,
+                )
+            ]
         incidents = _incidents(connection, where, args)
         examples = event_page(database, query, kind="denied", limit=20, offset=0)["events"]
         correlations = _correlations(connection, query, where, args)
@@ -274,42 +351,33 @@ def _denial_report(database, query: Query, period: dict) -> dict:
 
 
 def _incidents(connection, where: str, args: list) -> dict:
-    window = timedelta(minutes=INCIDENT_MINUTES)
-    events = 0
-    incidents = 0
-    users = set()
-    last: dict[tuple, datetime] = {}
-    connection.autocommit = False
-    cursor = connection.cursor(name="denial_incidents")
-    cursor.itersize = 4000
-    cursor.execute(
+    row = connection.execute(
         f"""
-        SELECT ts_msk, server_id, feature, username_fold, client_host_fold
-        FROM events
-        WHERE {where} AND kind = 'denied' AND ts_msk IS NOT NULL
-        ORDER BY username_fold, client_host_fold, server_id, feature, ts_msk
+        WITH ordered AS (
+            SELECT username_fold,
+                   ts_msk,
+                   LAG(ts_msk) OVER (
+                       PARTITION BY username_fold, client_host_fold, server_id, feature
+                       ORDER BY ts_msk
+                   ) AS prev
+            FROM events
+            WHERE {where} AND kind = 'denied' AND ts_msk IS NOT NULL AND ts_msk <> ''
+        )
+        SELECT COUNT(*) AS events,
+               COUNT(*) FILTER (
+                   WHERE prev IS NULL
+                      OR LEFT(ts_msk, 19)::timestamp - LEFT(prev, 19)::timestamp > (%s || ' minutes')::interval
+               ) AS incidents,
+               COUNT(DISTINCT NULLIF(username_fold, '')) AS users
+        FROM ordered
         """,
-        args,
-    )
-    for row in cursor:
-        events += 1
-        fold = row["username_fold"] or ""
-        if fold:
-            users.add(fold)
-        stamp = datetime.fromisoformat(row["ts_msk"])
-        key = (fold, row["client_host_fold"] or "", row["server_id"], row["feature"] or "")
-        previous = last.get(key)
-        if previous is None or stamp - previous > window:
-            incidents += 1
-        last[key] = stamp
-    cursor.close()
-    connection.rollback()
-    connection.autocommit = True
+        [*args, str(INCIDENT_MINUTES)],
+    ).fetchone()
     return {
         "window_minutes": INCIDENT_MINUTES,
-        "events": events,
-        "incidents": incidents,
-        "users": len(users),
+        "events": int(row["events"] or 0),
+        "incidents": int(row["incidents"] or 0),
+        "users": int(row["users"] or 0),
         "note": "Инцидент — серия отказов одного пользователя, компьютера, фичи и сервера внутри окна группировки.",
     }
 
@@ -532,29 +600,33 @@ def _pools_report(database, query: Query, period: dict) -> dict:
     pool_query = Query(start=query.start, end=query.end, servers=query.servers, feature=query.feature)
     where, args = _event_where(pool_query)
     config = _load_capacity_config()
-    peak = stream_concurrency(database, pool_query)
+    from analyzer.analytics import _peak_for
+
+    peak = _peak_for(database, pool_query, period)
     connection = connect(database, readonly=True)
     try:
         connection.execute("SET statement_timeout = '120s'")
         class_sql = denial_class_sql()
         rows = []
-        for row in connection.execute(
+        daily_sql, daily_args = daily_where(pool_query, table="event_daily")
+        pool_rows = connection.execute(
             f"""
-            SELECT server_id, COALESCE(feature, '') AS feature,
-                   COUNT(*) FILTER (WHERE kind IN ('out', 'denied', 'queued')) AS attempts,
-                   COUNT(*) FILTER (WHERE kind = 'out') AS checkouts,
-                   COUNT(*) FILTER (WHERE kind = 'denied') AS denials,
-                   COUNT(*) FILTER (WHERE kind = 'denied' AND ({class_sql}) = 'capacity') AS capacity_denials,
-                   COUNT(*) FILTER (WHERE kind = 'denied' AND ({class_sql}) = 'access') AS access_denials,
-                   COUNT(*) FILTER (WHERE kind = 'denied' AND ({class_sql}) = 'reserved') AS reserved_denials,
-                   COUNT(DISTINCT NULLIF(username_fold, '')) AS users
-            FROM events WHERE {where} AND COALESCE(feature, '') <> ''
+            SELECT server_id, feature,
+                   COALESCE(SUM(events) FILTER (WHERE kind IN ('out', 'denied', 'queued')), 0) AS attempts,
+                   COALESCE(SUM(events) FILTER (WHERE kind = 'out'), 0) AS checkouts,
+                   COALESCE(SUM(events) FILTER (WHERE kind = 'denied'), 0) AS denials,
+                   COALESCE(SUM(events) FILTER (WHERE kind = 'denied' AND denial_class = 'capacity'), 0) AS capacity_denials,
+                   COALESCE(SUM(events) FILTER (WHERE kind = 'denied' AND denial_class = 'access'), 0) AS access_denials,
+                   COALESCE(SUM(events) FILTER (WHERE kind = 'denied' AND denial_class = 'reserved'), 0) AS reserved_denials,
+                   NULL AS users
+            FROM event_daily WHERE {daily_sql} AND feature <> ''
             GROUP BY 1, 2
             ORDER BY capacity_denials DESC, denials DESC, attempts DESC
             LIMIT 80
             """,
-            args,
-        ):
+            daily_args,
+        )
+        for row in pool_rows:
             key = f"{row['server_id']}|{row['feature']}"
             confirmed = (config.get("pools") or {}).get(key) or (config.get("pools") or {}).get(row["feature"])
             observed_peak = None
@@ -584,15 +656,15 @@ def _pools_report(database, query: Query, period: dict) -> dict:
             for row in connection.execute(
                 f"""
                 SELECT feature, COUNT(DISTINCT server_id) AS servers,
-                       COUNT(*) FILTER (WHERE kind = 'denied') AS denials,
-                       COUNT(*) FILTER (WHERE kind = 'out') AS checkouts
-                FROM events WHERE {where} AND COALESCE(feature, '') <> ''
+                       COALESCE(SUM(events) FILTER (WHERE kind = 'denied'), 0) AS denials,
+                       COALESCE(SUM(events) FILTER (WHERE kind = 'out'), 0) AS checkouts
+                FROM event_daily WHERE {daily_sql} AND feature <> ''
                 GROUP BY feature
                 HAVING COUNT(DISTINCT server_id) > 1
                 ORDER BY denials DESC, feature
                 LIMIT 30
                 """,
-                args,
+                daily_args,
             )
         ]
         scenarios = []

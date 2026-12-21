@@ -193,6 +193,8 @@ def api_analytics_events(
     kind: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    weekday: int | None = None,
+    hour: int | None = None,
 ) -> dict:
     return event_page(
         None,
@@ -200,6 +202,8 @@ def api_analytics_events(
         kind=kind,
         limit=limit,
         offset=offset,
+        weekday=weekday,
+        hour=hour,
     )
 
 

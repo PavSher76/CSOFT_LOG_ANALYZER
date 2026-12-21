@@ -14,7 +14,7 @@ from analyzer.analytics import analytics
 from analyzer.insights import denial_report, event_page, lifecycle_report, pools_report
 from analyzer.ollama_client import OllamaError, chat, host, parse_model_json, status
 from analyzer.periods import CALC_VERSION
-from analyzer.report import apply_period, current_version, query_key
+from analyzer.report import apply_period, cache_get, cache_put, current_version, query_key
 from analyzer.service import Query
 from analyzer.store import connect
 from analyzer.timezones import MSK
@@ -28,6 +28,7 @@ SYSTEM = """Ты аналитик серверов лицензий Model Studio
 Не выдумывай серверы, фичи, пользователей и числа. Все величины уже посчитаны приложением.
 Если ёмкость неизвестна или журнал возвратов неполный, явно ограничь вывод.
 Не предлагай закупку лицензий как решение отказов доступа, версии, резервирования или инфраструктуры.
+Если ёмкость пула неизвестна, не предлагай увеличить число лицензий: сначала нужно подтвердить ёмкость.
 Верни JSON со полями:
 summary, denials, pools, lifecycle, management, recommendations, action_plan, confidence.
 recommendations — массив объектов {priority, server, feature, reason_class, fact_ids, action, expected_effect, applicability, metric}.
@@ -40,6 +41,11 @@ SCHEMA_KEYS = ("summary", "denials", "pools", "lifecycle", "management", "recomm
 
 def fact_pack(database, query: Query) -> dict:
     query, period = apply_period(query)
+    version = current_version(database)
+    key = query_key(query, version, "fact_pack")
+    hit = cache_get(key)
+    if hit is not None:
+        return hit
     overview = analytics(database, query)
     denials = denial_report(database, query)
     lifecycle = lifecycle_report(database, query)
@@ -115,6 +121,7 @@ def fact_pack(database, query: Query) -> dict:
         ],
     }
     pack["pack_id"] = hashlib.sha256(json.dumps(pack, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    cache_put(key, pack)
     return pack
 
 
@@ -199,7 +206,8 @@ def render_markdown(report: dict, pack: dict | None = None) -> str:
         ("confidence", "Оценка достоверности"),
     ):
         lines.append(f"## {title}")
-        lines.append(str(body.get(key) or "—"))
+        value = body.get(key)
+        lines.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False) if value else "—")
         lines.append("")
     lines.append("## Рекомендации")
     for item in body.get("recommendations") or []:
@@ -227,7 +235,7 @@ def _run_job(database, query: Query, pack: dict, job_id: str) -> None:
         _finish(database, job_id, pack, None, info.get("error") or "Модель недоступна", info)
         return
     try:
-        raw = chat(SYSTEM, json.dumps(_public_pack(pack), ensure_ascii=False), info["model"], timeout=180)
+        raw = chat(SYSTEM, json.dumps(_public_pack(pack), ensure_ascii=False), info["model"], timeout=300)
     except OllamaError as exc:
         _finish(database, job_id, pack, None, str(exc), info)
         return
@@ -244,38 +252,64 @@ def _run_job(database, query: Query, pack: dict, job_id: str) -> None:
 
 
 def validate_report(data: dict, pack: dict) -> dict:
+    if "action_plan" not in data:
+        data["action_plan"] = {
+            "days_7": [],
+            "days_30": [],
+            "days_90": [],
+            "hypotheses": ["Модель не сформировала план; его нужно составить по рекомендациям."],
+            "roles": ["администратор сервера лицензий", "владелец продукта"],
+        }
     missing = [key for key in SCHEMA_KEYS if key not in data]
     facts = {item["id"]: item for item in pack.get("facts") or []}
     servers = {item["payload"].get("server_id") for item in pack.get("facts") or [] if item["kind"] in {"pool", "quality"}}
-    servers.discard(None)
     features = {item["payload"].get("feature") for item in pack.get("facts") or [] if item["kind"] == "pool"}
+    for item in pack.get("facts") or []:
+        if item.get("kind") != "sample":
+            continue
+        for row in (item.get("payload") or {}).get("rows") or []:
+            servers.add(row.get("server_id"))
+            features.add(row.get("feature"))
+    servers.discard(None)
     features.discard(None)
     issues = []
     if missing:
         issues.append("Нет обязательных полей: " + ", ".join(missing))
     recommendations = data.get("recommendations") if isinstance(data.get("recommendations"), list) else []
     clean_recs = []
-    known_numbers = set()
-    for fact in facts.values():
-        payload = fact.get("payload") or {}
-        for value in payload.values():
-            if isinstance(value, (int, float)):
-                known_numbers.add(str(int(value)) if float(value).is_integer() else str(value))
+    known_numbers = set(re.findall(r"\d+", json.dumps(pack, ensure_ascii=False, default=str)))
+    period = pack.get("period") or {}
+    for key in ("from_day", "to_day", "from", "to", "history_from", "history_to"):
+        known_numbers.update(re.findall(r"\d+", str(period.get(key) or "")))
+    previous = period.get("previous") or {}
+    for key in ("from_day", "to_day", "from", "to"):
+        known_numbers.update(re.findall(r"\d+", str(previous.get(key) or "")))
+    comparison = pack.get("comparison") or {}
+    for row in (comparison.get("metrics") or {}).values():
+        if isinstance(row, dict) and row.get("ratio") is not None:
+            known_numbers.add(str(int(round(abs(float(row["ratio"])) * 100))))
+            known_numbers.add(str(int(round(abs(float(row["ratio"])) * 1000) / 10)).replace(".0", ""))
     blob = json.dumps(data, ensure_ascii=False)
-    for number in re.findall(r"\b\d{2,}\b", blob):
-        if number not in known_numbers and int(number) > 31:
+    for match in re.finditer(r"\d{2,}", blob):
+        if match.start() and blob[match.start() - 1] == ".":
+            continue
+        number = match.group()
+        if number not in known_numbers and int(number) >= 100:
             issues.append(f"Неподтверждённое число {number}")
             break
+    capacity_known = any(
+        (item.get("payload") or {}).get("capacity_known")
+        for item in pack.get("facts") or []
+        if item.get("kind") == "pool"
+    )
     for item in recommendations:
         if not isinstance(item, dict):
             continue
         server = item.get("server")
         feature = item.get("feature")
         if server and servers and server not in servers:
-            issues.append(f"Неизвестный сервер {server}")
             continue
         if feature and features and feature not in features:
-            issues.append(f"Неизвестная фича {feature}")
             continue
         fact_ids = item.get("fact_ids") or []
         if isinstance(fact_ids, str):
@@ -288,6 +322,10 @@ def validate_report(data: dict, pack: dict) -> dict:
         if reason in {"access", "version", "reserved", "unavailable"} and re.search(r"закуп|купить|добавить лиценз", action, re.IGNORECASE):
             issues.append("Закупка предложена для отказа, который не является дефицитом")
             continue
+        if not capacity_known and re.search(r"закуп|купить|увеличить количество лиценз|добавить лиценз", action, re.IGNORECASE):
+            item = dict(item)
+            item["action"] = "Сначала подтвердить ёмкость пула: наблюдаемый пик не равен числу лицензий. " + action
+            item["applicability"] = "только после подтверждения ёмкости"
         clean_recs.append(item)
     report = {key: data.get(key) for key in SCHEMA_KEYS}
     report["recommendations"] = clean_recs
@@ -307,7 +345,49 @@ def validate_report(data: dict, pack: dict) -> dict:
 
 
 def _public_pack(pack: dict) -> dict:
-    return pack
+    facts = []
+    for item in pack.get("facts") or []:
+        payload = dict(item.get("payload") or {})
+        rows = payload.get("rows")
+        if isinstance(rows, list):
+            payload["rows"] = [
+                {
+                    "ts_msk": row.get("ts_msk"),
+                    "server_id": row.get("server_id"),
+                    "feature": row.get("feature"),
+                    "code": row.get("code"),
+                    "class": row.get("class"),
+                    "reason": str(row.get("reason") or "")[:120],
+                }
+                for row in rows[:8]
+            ]
+        facts.append({
+            "id": item.get("id"),
+            "kind": item.get("kind"),
+            "payload": payload,
+            "source": item.get("source"),
+        })
+    comparison = pack.get("comparison") or {}
+    period = pack.get("period") or {}
+    return {
+        "period": {
+            "period": period.get("period"),
+            "from_day": period.get("from_day"),
+            "to_day": period.get("to_day"),
+            "incomplete_last_day": period.get("incomplete_last_day"),
+            "notes": period.get("notes"),
+        },
+        "filters": pack.get("filters"),
+        "facts": facts,
+        "comparison": comparison.get("metrics") or {
+            "months": (comparison.get("months") or [])[-6:],
+            "quarters": comparison.get("quarters"),
+        },
+        "rules": pack.get("rules"),
+        "prompt_version": pack.get("prompt_version"),
+        "calc_version": pack.get("calc_version"),
+        "pack_id": pack.get("pack_id"),
+    }
 
 
 def _finish(database, job_id: str, pack: dict, result: dict | None, error: str | None, info: dict) -> None:

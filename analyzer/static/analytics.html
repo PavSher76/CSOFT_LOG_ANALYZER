@@ -108,6 +108,17 @@
           <section class="panel"><div class="panel-head"><div><h2>Активные пользователи</h2><p class="quiet">До 15 по количеству обращений</p></div></div><div id="users-table" class="table-scroll"></div></section>
           <section class="panel"><div class="panel-head"><div><h2>Длительность сеансов</h2><p class="quiet">Закрытые сеансы выбранного периода</p></div></div><div id="session-summary" class="session-summary"></div><div id="duration" class="bars"></div></section>
         </div>
+        <section class="panel">
+          <div class="panel-head">
+            <div><h2>Полные рейтинги</h2><p class="quiet">Пагинация и сортировка по спросу, отказам и доле отказов</p></div>
+            <div class="head-actions">
+              <select id="rank-kind"><option value="servers">Серверы</option><option value="features">Фичи</option><option value="users">Пользователи</option></select>
+              <select id="rank-sort"><option value="attempts">Обращения</option><option value="denials">Отказы</option><option value="rate">Доля отказов</option></select>
+            </div>
+          </div>
+          <div id="rank-full" class="table-scroll"></div>
+          <div class="pager"><button type="button" class="button secondary" id="rank-prev">Назад</button><span id="rank-page" class="quiet"></span><button type="button" class="button secondary" id="rank-next">Дальше</button></div>
+        </section>
       </section>
       <section id="tab-denials" class="tab-panel" hidden>
         <section class="panel"><div class="panel-head"><div><h2>Классы отказов</h2><p id="denial-filter-note" class="quiet"></p></div></div><div id="denial-classes" class="bars"></div></section>
@@ -118,10 +129,11 @@
         <section class="panel"><div class="panel-head"><div><h2>UNSUPPORTED</h2><p class="quiet">Отдельно от DENIED, с причинами</p></div></div><div id="unsupported" class="table-scroll"></div></section>
         <section class="panel"><div class="panel-head"><div><h2>Сервер × фича</h2><p class="quiet">Количество и доля отказов</p></div></div><div id="denial-matrix" class="table-scroll"></div></section>
         <section class="panel"><div class="panel-head"><div><h2>Корреляции</h2><p class="quiet">Наблюдения с окном анализа; причинные выводы — гипотезы</p></div></div><div id="correlations"></div></section>
-        <section class="panel"><div class="panel-head"><div><h2>Записи журнала</h2><p class="quiet">Детализация с исходной позицией</p></div></div><div id="denial-events" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Записи журнала</h2><p id="events-caption" class="quiet">Детализация с исходной позицией</p></div></div><div id="denial-events" class="table-scroll"></div><div class="pager"><button type="button" class="button secondary" id="events-prev">Назад</button><span id="events-page" class="quiet"></span><button type="button" class="button secondary" id="events-next">Дальше</button></div></section>
       </section>
       <section id="tab-lifecycle" class="tab-panel" hidden>
         <section id="life-metrics" class="metrics"></section>
+        <section id="life-offhours" class="metrics"></section>
         <section class="panel"><div class="panel-head"><div><h2>Качество журналирования по серверам</h2><p class="quiet">OUT/IN, покрытие и допустимость выводов о длительности</p></div></div><div id="life-servers" class="table-scroll"></div></section>
         <section class="panel"><div class="panel-head"><div><h2>Длительные и незакрытые удержания</h2><p class="quiet">Неполное наблюдение помечено отдельно</p></div></div><div id="holders" class="table-scroll"></div></section>
       </section>

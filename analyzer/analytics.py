@@ -102,7 +102,7 @@ def analytics(database: str | None, query: Query) -> dict:
 def _analytics(database, query: Query, period: dict) -> dict:
     result = _empty()
     result["period"] = period
-    use_daily = not query.user and not query.exact and not query.denial_class
+    use_daily = not query.user and not query.exact
     where, args = _event_where(query)
     session_where, session_args = _session_where(query)
     connection = connect(database, readonly=True)
@@ -625,6 +625,7 @@ def ranking_page(database, query: Query, *, kind: str, offset: int = 0, limit: i
                 "denials": "denials DESC",
                 "rate": "CASE WHEN SUM(attempts) = 0 THEN 0 ELSE SUM(denials)::float / SUM(attempts) END DESC",
                 "attempts": "attempts DESC",
+                "users": "attempts DESC",
             }.get(sort, "attempts DESC")
             rows = [
                 _with_rate(dict(row))
@@ -650,7 +651,26 @@ def ranking_page(database, query: Query, *, kind: str, offset: int = 0, limit: i
                 f"SELECT COUNT(DISTINCT {column}) FROM event_daily WHERE {where} AND {column} <> ''",
                 args,
             ).fetchone()[0]
-            rows = _daily_ranking(connection, query, column, offset + limit)[offset:]
+            order = {
+                "denials": "denials DESC",
+                "rate": "CASE WHEN attempts = 0 THEN 0 ELSE denials::float / attempts END DESC",
+                "attempts": "attempts DESC",
+            }.get(sort, "attempts DESC")
+            rows = [
+                _with_rate(dict(row))
+                for row in connection.execute(
+                    f"""
+                    SELECT * FROM (
+                        SELECT {column} AS id, {column} AS name, {_DAILY_COUNTS}
+                        FROM event_daily WHERE {where} AND {column} <> ''
+                        GROUP BY {column}
+                    ) ranked
+                    ORDER BY {order}, id
+                    LIMIT %s OFFSET %s
+                    """,
+                    [*args, limit, offset],
+                )
+            ]
         return {"period": period, "total": total, "offset": offset, "limit": limit, "rows": rows, "kind": kind}
     finally:
         connection.close()
