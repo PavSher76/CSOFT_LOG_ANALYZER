@@ -9,17 +9,19 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import time
+from pathlib import Path
 
 import psycopg
 
 from analyzer.envfile import load_dotenv
+from analyzer.indexes import CORE_INDEXES
 from analyzer.models import USER_KINDS
 from analyzer.paths import database_url, project_root
 from analyzer.store import (
+    STATEMENTS,
     _EVENT_COLUMNS,
     _INSERT_EVENTS,
     _STAGE,
-    ensure_schema,
     event_key_from_fields,
 )
 
@@ -35,7 +37,7 @@ SECONDARY_INDEXES = (
     "idx_sessions_start",
     "idx_sessions_feature",
     "idx_sessions_server",
-)
+) + tuple(item.name for item in CORE_INDEXES)
 INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_events_msk ON events (ts_msk)",
     "CREATE INDEX IF NOT EXISTS idx_events_user ON events (username_fold)",
@@ -45,10 +47,10 @@ INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_sessions_start ON sessions (start_msk)",
     "CREATE INDEX IF NOT EXISTS idx_sessions_feature ON sessions (server_id, feature)",
     "CREATE INDEX IF NOT EXISTS idx_sessions_server ON sessions (server_id)",
-)
+) + tuple(item.statement() for item in CORE_INDEXES)
 
 _SESSION_INCOMING = """
-CREATE UNLOGGED TABLE IF NOT EXISTS session_incoming (
+CREATE TABLE IF NOT EXISTS session_incoming (
     session_key TEXT PRIMARY KEY,
     server_id TEXT,
     feature TEXT,
@@ -105,49 +107,102 @@ ON CONFLICT (session_key) DO NOTHING
 """
 
 
-def main() -> None:
-    load_dotenv()
-    source = project_root() / "data" / "analyzer.sqlite"
-    if not source.is_file():
-        raise SystemExit(f"Нет файла {source}")
-    started = time.time()
-    target = database_url().rsplit("/", 1)[-1]
-    print(f"Перенос в базу {target}", flush=True)
-    pg = psycopg.connect(database_url())
-    pg.autocommit = True
-    ensure_schema(pg)
-    for name in SECONDARY_INDEXES:
-        pg.execute(f"DROP INDEX IF EXISTS {name}")
-    pg.execute("ALTER TABLE events SET (autovacuum_enabled = false)")
-    pg.execute("ALTER TABLE sessions SET (autovacuum_enabled = false)")
-    pg.execute(_STAGE)
-    pg.execute(_SESSION_STAGE)
-    pg.execute(_SESSION_INCOMING)
-    pg.execute("SET synchronous_commit TO off")
-    pg.autocommit = False
-    sqlite_file = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
-    sqlite_file.execute("PRAGMA query_only=ON")
-    sqlite_file.execute("PRAGMA busy_timeout=60000")
-    try:
-        read_events, inserted_events = _events(sqlite_file, pg)
-        read_sessions, inserted_sessions = _sessions(sqlite_file, pg)
-        _servers(sqlite_file, pg)
-        _meta(sqlite_file, pg)
-        pg.commit()
-    finally:
-        sqlite_file.close()
-        pg.close()
-    pg = psycopg.connect(database_url(), autocommit=True)
+SOURCE_MARK = "transfer_source"
+SESSION_KEY_MARK = "transfer_session_key"
+
+
+def source_namespace(source: Path) -> str:
+    stat = source.stat()
+    raw = f"{source.resolve()}|{stat.st_size}|{int(stat.st_mtime)}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def restore_maintenance(url: str | None = None) -> None:
+    pg = psycopg.connect(url or database_url(), autocommit=True)
     try:
         pg.execute("SET maintenance_work_mem TO '512MB'")
         for statement in INDEX_SQL:
-            print(f"Индекс: {statement.split('EXISTS ')[1].split(' ON')[0]}", flush=True)
             pg.execute(statement)
+        pg.execute("CREATE INDEX IF NOT EXISTS idx_events_server_order ON events (server_id, ts_utc, generation, line_no)")
         pg.execute("ALTER TABLE events SET (autovacuum_enabled = true)")
         pg.execute("ALTER TABLE sessions SET (autovacuum_enabled = true)")
-        pg.execute("ANALYZE events")
-        pg.execute("ANALYZE sessions")
-        pg.execute("ANALYZE servers")
+    finally:
+        pg.close()
+
+
+def transfer(
+    source: Path | None = None,
+    url: str | None = None,
+    *,
+    batch: int = BATCH,
+    stop_after_sessions: int | None = None,
+    publish: bool = True,
+    fail_after_prepare: bool = False,
+) -> dict:
+    source = Path(source) if source else project_root() / "data" / "analyzer.sqlite"
+    if not source.is_file():
+        raise FileNotFoundError(f"Нет файла {source}")
+    target = url or database_url()
+    started = time.time()
+    pg = psycopg.connect(target)
+    pg.autocommit = True
+    try:
+        for statement in STATEMENTS:
+            if "CREATE INDEX" in statement:
+                continue
+            pg.execute(statement)
+        pg.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS generation INTEGER NOT NULL DEFAULT 0")
+        for name in SECONDARY_INDEXES:
+            pg.execute(f"DROP INDEX IF EXISTS {name}")
+        pg.execute("ALTER TABLE events SET (autovacuum_enabled = false)")
+        pg.execute("ALTER TABLE sessions SET (autovacuum_enabled = false)")
+        pg.execute(_STAGE)
+        pg.execute(_SESSION_STAGE)
+        pg.execute(_SESSION_INCOMING)
+        pg.execute("ALTER TABLE session_incoming SET LOGGED")
+        pg.execute("SET synchronous_commit TO off")
+        if fail_after_prepare:
+            raise RuntimeError("simulated transfer failure")
+        pg.autocommit = False
+        sqlite_file = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+        sqlite_file.execute("PRAGMA query_only=ON")
+        sqlite_file.execute("PRAGMA busy_timeout=60000")
+        try:
+            namespace = source_namespace(source)
+            previous = _mark(pg, SOURCE_MARK)
+            if previous and previous != namespace:
+                _set_mark(pg, EVENT_MARK, "0")
+                _set_mark(pg, SESSION_MARK, "0")
+                pg.execute("TRUNCATE session_incoming")
+                pg.commit()
+            if _mark(pg, SESSION_KEY_MARK) != "sqlite-id":
+                pg.execute("TRUNCATE session_incoming")
+                _set_mark(pg, SESSION_MARK, "0")
+                _set_mark(pg, SESSION_KEY_MARK, "sqlite-id")
+                pg.commit()
+            _set_mark(pg, SOURCE_MARK, namespace)
+            pg.commit()
+            read_events, inserted_events = _events(sqlite_file, pg, batch=batch)
+            read_sessions, inserted_sessions = _sessions(
+                sqlite_file,
+                pg,
+                namespace=namespace,
+                batch=batch,
+                stop_after=stop_after_sessions,
+                publish=publish,
+            )
+            if publish and stop_after_sessions is None:
+                _servers(sqlite_file, pg)
+                _meta(sqlite_file, pg)
+                pg.commit()
+        finally:
+            sqlite_file.close()
+    finally:
+        pg.close()
+        restore_maintenance(target)
+    spent = int(time.time() - started)
+    pg = psycopg.connect(target, autocommit=True)
+    try:
         counts = pg.execute(
             """
             SELECT
@@ -158,17 +213,42 @@ def main() -> None:
         ).fetchone()
     finally:
         pg.close()
-    spent = int(time.time() - started)
+    result = {
+        "read_events": read_events if "read_events" in locals() else 0,
+        "inserted_events": inserted_events if "inserted_events" in locals() else 0,
+        "read_sessions": read_sessions if "read_sessions" in locals() else 0,
+        "inserted_sessions": inserted_sessions if "inserted_sessions" in locals() else 0,
+        "events": counts[0],
+        "sessions": counts[1],
+        "servers": counts[2],
+        "seconds": spent,
+    }
+    return result
+
+
+def recover_sessions(source: Path, url: str | None = None) -> dict:
+    """Дописывает сеансы, потерянные из-за прежнего ключа без исходного id."""
+    return transfer(source, url, publish=True)
+
+
+def main() -> None:
+    load_dotenv()
+    source = project_root() / "data" / "analyzer.sqlite"
+    if not source.is_file():
+        raise SystemExit(f"Нет файла {source}")
+    target = database_url().rsplit("/", 1)[-1]
+    print(f"Перенос в базу {target}", flush=True)
+    result = transfer(source, database_url())
     print(
-        f"Готово за {spent // 60} мин {spent % 60} с. "
-        f"Прочитано событий {read_events}, новых {inserted_events}, пропущено дублей {read_events - inserted_events}. "
-        f"Сеансов прочитано {read_sessions}, новых ключей {inserted_sessions}. "
-        f"В PostgreSQL: событий {counts[0]}, сеансов {counts[1]}, серверов {counts[2]}.",
+        f"Готово за {result['seconds'] // 60} мин {result['seconds'] % 60} с. "
+        f"Прочитано событий {result['read_events']}, новых {result['inserted_events']}. "
+        f"Сеансов прочитано {result['read_sessions']}, новых ключей {result['inserted_sessions']}. "
+        f"В PostgreSQL: событий {result['events']}, сеансов {result['sessions']}, серверов {result['servers']}.",
         flush=True,
     )
 
 
-def _events(sqlite_file: sqlite3.Connection, pg: psycopg.Connection) -> tuple[int, int]:
+def _events(sqlite_file: sqlite3.Connection, pg: psycopg.Connection, batch: int = BATCH) -> tuple[int, int]:
     last = int(_mark(pg, EVENT_MARK) or 0)
     total = sqlite_file.execute("SELECT MAX(id) FROM events").fetchone()[0] or 0
     cursor = sqlite_file.execute(
@@ -185,7 +265,7 @@ def _events(sqlite_file: sqlite3.Connection, pg: psycopg.Connection) -> tuple[in
     read = 0
     inserted = 0
     while True:
-        rows = cursor.fetchmany(BATCH)
+        rows = cursor.fetchmany(batch)
         if not rows:
             break
         payload = [_event_row(row) for row in rows]
@@ -200,12 +280,22 @@ def _events(sqlite_file: sqlite3.Connection, pg: psycopg.Connection) -> tuple[in
         _set_mark(pg, EVENT_MARK, str(last))
         pg.commit()
         read += len(rows)
-        if read <= BATCH or read % (BATCH * 10) == 0 or len(rows) < BATCH:
+        if read % 1_000_000 == 0:
+            _checkpoint(pg)
+        if read <= batch or read % (batch * 10) == 0 or len(rows) < batch:
             print(f"События: id {last} из {total}, в этом запуске прочитано {read}, новых {inserted}", flush=True)
     return read, inserted
 
 
-def _sessions(sqlite_file: sqlite3.Connection, pg: psycopg.Connection) -> tuple[int, int]:
+def _sessions(
+    sqlite_file: sqlite3.Connection,
+    pg: psycopg.Connection,
+    *,
+    namespace: str,
+    batch: int = BATCH,
+    stop_after: int | None = None,
+    publish: bool = True,
+) -> tuple[int, int]:
     last = int(_mark(pg, SESSION_MARK) or 0)
     total = sqlite_file.execute("SELECT MAX(id) FROM sessions").fetchone()[0] or 0
     cursor = sqlite_file.execute(
@@ -222,7 +312,7 @@ def _sessions(sqlite_file: sqlite3.Connection, pg: psycopg.Connection) -> tuple[
     read = 0
     inserted = 0
     while True:
-        rows = cursor.fetchmany(BATCH)
+        rows = cursor.fetchmany(batch)
         if not rows:
             break
         with pg.cursor() as writer:
@@ -236,7 +326,7 @@ def _sessions(sqlite_file: sqlite3.Connection, pg: psycopg.Connection) -> tuple[
                 """
             ) as copy:
                 for row in rows:
-                    copy.write_row(_session_row(row))
+                    copy.write_row(_session_row(row, namespace))
             writer.execute(_INSERT_SESSION_KEYS)
             inserted += writer.rowcount or 0
             writer.execute("DELETE FROM session_stage")
@@ -244,8 +334,14 @@ def _sessions(sqlite_file: sqlite3.Connection, pg: psycopg.Connection) -> tuple[
         _set_mark(pg, SESSION_MARK, str(last))
         pg.commit()
         read += len(rows)
-        if read % (BATCH * 10) == 0 or len(rows) < BATCH:
+        if read % 1_000_000 == 0:
+            _checkpoint(pg)
+        if read % (batch * 10) == 0 or len(rows) < batch:
             print(f"Сеансы: id {last} из {total}, в этом запуске прочитано {read}, новых {inserted}", flush=True)
+        if stop_after is not None and read >= stop_after:
+            return read, inserted
+    if not publish:
+        return read, inserted
     with pg.cursor() as writer:
         writer.execute("TRUNCATE sessions RESTART IDENTITY")
         writer.execute(
@@ -383,12 +479,13 @@ def _event_row(row: tuple) -> tuple:
         reason,
         error_code,
         raw or "",
+        0,
     )
 
 
-def _session_row(row: tuple) -> tuple:
+def _session_row(row: tuple, namespace: str) -> tuple:
     (
-        _id,
+        sqlite_id,
         server_id,
         feature,
         username,
@@ -405,19 +502,7 @@ def _session_row(row: tuple) -> tuple:
         duration_sec,
         status,
     ) = row
-    parts = [
-        server_id or "",
-        feature or "",
-        (username or "").casefold(),
-        (client_host or "").casefold(),
-        str(count if count is not None else 0),
-        start_msk or "",
-        end_msk or "",
-        effective_end_msk or "",
-        "" if duration_sec is None else str(duration_sec),
-        status or "",
-    ]
-    key = hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+    key = f"{namespace}:{sqlite_id}"
     return (
         key,
         server_id,
@@ -436,6 +521,12 @@ def _session_row(row: tuple) -> tuple:
         duration_sec,
         status,
     )
+
+
+def _checkpoint(pg: psycopg.Connection) -> None:
+    pg.autocommit = True
+    pg.execute("CHECKPOINT")
+    pg.autocommit = False
 
 
 def _mark(pg: psycopg.Connection, key: str) -> str | None:

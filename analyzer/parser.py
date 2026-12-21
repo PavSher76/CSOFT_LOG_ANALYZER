@@ -8,7 +8,9 @@ Start-Date и датой запуска, а при флаге lmgrd -datestamp �
 
 from __future__ import annotations
 
+import codecs
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -133,16 +135,56 @@ class _Row:
     reason: str | None
     error_code: str | None
     hostname_hint: str | None
+    record_no: int = 0
+
+
+def detect_log_encoding(path: Path) -> tuple[str, str | None]:
+    """Возвращает кодировку и предупреждение, если данные неоднозначны."""
+    with path.open("rb") as handle:
+        prefix = handle.read(4)
+    if prefix.startswith(b"\xff\xfe") or prefix.startswith(b"\xfe\xff"):
+        return "utf-16", None
+    if prefix.startswith(b"\xef\xbb\xbf"):
+        utf8_ok, warning = _utf8_valid(path, skip=3)
+        if utf8_ok:
+            return "utf-8-sig", warning
+        return "cp1251", "UTF-8 BOM есть, но дальше файл не читается как UTF-8; взята Windows-1251."
+    utf8_ok, warning = _utf8_valid(path, skip=0)
+    if utf8_ok:
+        return "utf-8", warning
+    return "cp1251", None
+
+
+def _utf8_valid(path: Path, *, skip: int) -> tuple[bool, str | None]:
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    warning = None
+    with path.open("rb") as handle:
+        if skip:
+            handle.read(skip)
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            try:
+                decoder.decode(chunk)
+            except UnicodeDecodeError:
+                return False, None
+        try:
+            decoder.decode(b"", final=True)
+        except UnicodeDecodeError:
+            return False, "Файл оборван на незавершённом символе UTF-8."
+    return True, warning
 
 
 def read_log_text(path: Path) -> str:
+    encoding, _warning = detect_log_encoding(path)
     data = path.read_bytes()
-    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
-        return data.decode("utf-16")
-    if data.startswith(b"\xef\xbb\xbf"):
-        data = data[3:]
+    if encoding.startswith("utf-16"):
+        return data.decode(encoding)
+    if encoding == "utf-8-sig":
+        return data.decode("utf-8-sig")
     try:
-        return data.decode("utf-8")
+        return data.decode(encoding)
     except UnicodeDecodeError:
         return data.decode("cp1251", errors="replace")
 
@@ -180,7 +222,11 @@ def split_glued(line: str) -> list[str]:
 
 
 def parse_log_file(path: Path, override: str | None = None) -> ServerParse:
-    return _collect(path.name, path.stem, _iter_records_from_path(path), override)
+    parsed = _collect(path.name, path.stem, _iter_records_from_path(path), override)
+    _encoding, warning = detect_log_encoding(path)
+    if warning:
+        parsed.warnings.append(warning)
+    return parsed
 
 
 def parse_log_text(
@@ -201,6 +247,9 @@ def open_log_stream(path: Path, override: str | None = None):
         yield from _iter_events(running, _iter_records_from_path(path))
         running.finish()
 
+    _encoding, warning = detect_log_encoding(path)
+    if warning:
+        running.warnings.append(warning)
     return running, generate()
 
 
@@ -209,8 +258,8 @@ def _iter_records_from_text(text: str):
         raw = line.rstrip("\r")
         if not raw.strip():
             continue
-        for piece in split_glued(raw):
-            yield line_no, piece
+        for record_no, piece in enumerate(split_glued(raw)):
+            yield line_no, record_no, piece
 
 
 def _iter_records_from_path(path: Path):
@@ -219,22 +268,12 @@ def _iter_records_from_path(path: Path):
             raw = line.rstrip("\r\n")
             if not raw.strip():
                 continue
-            for piece in split_glued(raw):
-                yield line_no, piece
+            for record_no, piece in enumerate(split_glued(raw)):
+                yield line_no, record_no, piece
 
 
 def _open_log(path: Path):
-    with path.open("rb") as handle:
-        probe = handle.read(262144)
-    if probe.startswith(b"\xff\xfe") or probe.startswith(b"\xfe\xff"):
-        encoding = "utf-16"
-    else:
-        payload = probe[3:] if probe.startswith(b"\xef\xbb\xbf") else probe
-        encoding = "utf-8"
-        try:
-            payload.decode("utf-8")
-        except UnicodeDecodeError:
-            encoding = "cp1251"
+    encoding, _warning = detect_log_encoding(path)
     return path.open("r", encoding=encoding, errors="replace")
 
 
@@ -254,9 +293,9 @@ class _Running:
         self.tz_label: str | None = None
         self.tz_source: str | None = None
         self.offset_minutes: int | None = None
-        self._offsets: list[int] = []
-        self._sources: list[str] = []
-        self._labels: list[str] = []
+        self._offsets: Counter = Counter()
+        self._sources: Counter = Counter()
+        self._labels: Counter = Counter()
         if override:
             self.override_match = resolve_tz_label(override)
             if self.override_match is None:
@@ -266,10 +305,10 @@ class _Running:
         if event.kind not in USER_KINDS:
             return
         self.user_events += 1
-        self._offsets.append(event.offset_minutes)
-        self._sources.append(event.tz_source)
+        self._offsets[event.offset_minutes] += 1
+        self._sources[event.tz_source] += 1
         if event.tz_label:
-            self._labels.append(event.tz_label)
+            self._labels[event.tz_label] += 1
         if self.first_msk is None or event.ts_msk < self.first_msk:
             self.first_msk = event.ts_msk
         if self.last_msk is None or event.ts_msk > self.last_msk:
@@ -288,8 +327,8 @@ class _Running:
             self.warnings.append("В файле нет событий выдачи, возврата или отказа.")
         offset = _mode(self._offsets)
         source = _mode(self._sources)
-        if len(set(self._offsets)) > 1:
-            listed = ", ".join(format_offset(item) for item in sorted(set(self._offsets)))
+        if len(self._offsets) > 1:
+            listed = ", ".join(format_offset(item) for item in sorted(self._offsets))
             self.warnings.append(f"В файле несколько смещений ({listed}). Каждое событие переведено по своему.")
         self.warnings = _collapse_date_warnings(self.warnings)
         self.tz_label = _display_label(self.start_decl, self._labels, offset, source)
@@ -326,9 +365,14 @@ def _iter_events(running: _Running, records):
     decls: list[tuple[int, TzMatch, str]] = []
     carry: tuple[TzMatch, str] | None = None
     segment_cap = 250_000
+    anchors = 0
 
-    def anchors_of(buffer: list[_Row]) -> int:
-        return sum(1 for item in buffer if item.explicit_date is not None and item.tod is not None)
+    def row_is_anchor(row: _Row) -> bool:
+        return row.explicit_date is not None and row.tod is not None
+
+    def recount_anchors() -> None:
+        nonlocal anchors
+        anchors = sum(1 for item in rows if row_is_anchor(item))
 
     def flush(*, keep_last: bool, pin: bool = False):
         nonlocal rows, decls, carry
@@ -359,13 +403,18 @@ def _iter_events(running: _Running, records):
         else:
             rows = []
             decls = []
+        recount_anchors()
 
-    for line_no, raw in records:
+    for line_no, record_no, raw in records:
         header = _HEADER_TZ.match(raw)
         flex = _match_flex(raw)
         if header and flex is None:
             match = resolve_tz_label(header.group("tz"))
-            rows.append(_blank(line_no, raw))
+            blank = _blank(line_no, raw)
+            blank.record_no = record_no
+            rows.append(blank)
+            if row_is_anchor(blank):
+                anchors += 1
             if match:
                 decls.append((len(rows) - 1, match, "header"))
             else:
@@ -375,10 +424,13 @@ def _iter_events(running: _Running, records):
             continue
         row, start_match, tz_line = flex
         row.line_no = line_no
+        row.record_no = record_no
         row.raw = raw[:500]
         if row.hostname_hint:
             running.hostname = row.hostname_hint
         rows.append(row)
+        if row_is_anchor(row):
+            anchors += 1
         index = len(rows) - 1
         if start_match:
             decls.append((index, start_match, "start-date"))
@@ -387,9 +439,9 @@ def _iter_events(running: _Running, records):
             decls.append((index, row.inline, "iso"))
         if tz_line:
             decls.append((index, tz_line, "time-zone-line"))
-        if anchors_of(rows) >= 2:
+        if anchors >= 2:
             yield from flush(keep_last=True)
-        elif len(rows) >= segment_cap and anchors_of(rows) >= 1:
+        elif len(rows) >= segment_cap and anchors >= 1:
             yield from flush(keep_last=False, pin=True)
     yield from flush(keep_last=False)
 
@@ -448,6 +500,7 @@ def _events_from(running: _Running, rows, dates, decls, carry):
             reason=row.reason,
             error_code=row.error_code,
             raw=row.raw,
+            record_no=row.record_no,
         )
 
 
@@ -465,7 +518,7 @@ def _collapse_date_warnings(warnings: list[str]) -> list[str]:
 
 def _display_label(
     start_decl: TzMatch | None,
-    labels: list[str],
+    labels: Counter | list[str],
     offset: int | None,
     source: str | None,
 ) -> str | None:
@@ -485,10 +538,11 @@ def _display_label(
     return start_decl.label if start_decl else None
 
 
-def _mode(values: list):
+def _mode(values: Counter | list):
     if not values:
         return None
-    return max(set(values), key=values.count)
+    counts = values if isinstance(values, Counter) else Counter(values)
+    return counts.most_common(1)[0][0]
 
 
 def _iso(value: datetime) -> str:
@@ -554,6 +608,12 @@ def _match_flex(raw: str) -> tuple[_Row, TzMatch | None, TzMatch | None] | None:
             tz_line = resolve_tz_label(tz_found.group("tz"))
 
     action = _parse_action(msg)
+    if action is None and msg.startswith("T)"):
+        # В журнале встречается обломок поля демона: "(lmgrd) T) IN: ...".
+        repaired = _parse_action(msg[2:].lstrip())
+        if repaired is not None:
+            action = repaired
+            msg = msg[2:].lstrip()
     kind = action["kind"] if action else _lifecycle(msg)
     row = _Row(
         line_no=0,

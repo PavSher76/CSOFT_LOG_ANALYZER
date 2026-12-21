@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from analyzer.parser import parse_log_text
-from analyzer.sessions import build_sessions
+from analyzer.sessions import SessionBuilder, build_sessions
 
 
 class ParserTests(unittest.TestCase):
@@ -97,7 +97,7 @@ class ParserTests(unittest.TestCase):
             [
                 "10:00:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Wed Dec 09 2026 10:00:00 Russian Standard Time",
                 "10:05:00 (csoft) OUT: \"MSCS_Pipe\" Кузнецов@ПК-1 (2 licenses)",
-                "11:00:00 (csoft) IN: \"MSCS_Pipe\" Кузнецов@ПК-1",
+                "11:00:00 (csoft) IN: \"MSCS_Pipe\" Кузнецов@ПК-1 (2 licenses)",
             ]
         )
         with tempfile.TemporaryDirectory() as folder:
@@ -173,6 +173,22 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(event.username, "VisunVV")
         self.assertEqual(parsed.hostname, "LIC-TGP")
 
+    def test_broken_daemon_suffix_still_reads_return(self):
+        text = "\n".join(
+            [
+                "10:00:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Wed Dec 09 2026 10:00:00 Russian Standard Time",
+                '10:01:00 (NANOSOFT) OUT: "NanoCAD_Plus" LarchenkoEE@KRK09-W0109',
+                '13:39:35 (lmgrd) T) IN: "NanoCAD_Plus" LarchenkoEE@KRK09-W0109  (SHUTDOWN)',
+            ]
+        )
+        parsed = parse_log_text(text, "nanosoft", "nanosoft.log")
+        kinds = [item.kind for item in parsed.events if item.kind in {"out", "in"}]
+        self.assertEqual(kinds, ["out", "in"])
+        returned = next(item for item in parsed.events if item.kind == "in")
+        self.assertEqual(returned.username, "LarchenkoEE")
+        self.assertEqual(returned.feature, "NanoCAD_Plus")
+        self.assertEqual(returned.line_no, 3)
+
     def test_glued_line_keeps_timestamp_and_checkout(self):
         text = "\n".join(
             [
@@ -219,6 +235,231 @@ class ParserTests(unittest.TestCase):
         self.assertFalse(any("не сошлась" in item for item in parsed.warnings), parsed.warnings)
         checkout = next(item for item in parsed.events if item.kind == "out")
         self.assertEqual(checkout.ts_local, "2026-11-17T14:10:00+07:00")
+
+    def test_cp1251_cyrillic_after_ascii_prefix(self):
+        prefix = "\n".join(
+            [
+                "10:00:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Wed Dec 09 2026 10:00:00 Russian Standard Time",
+                "10:00:01 (csoft) TIMESTAMP 12/9/2026",
+            ]
+        )
+        padding = ("10:00:02 (csoft) " + ("x" * 80) + "\n") * 4000
+        tail = '11:00:00 (csoft) OUT: "MSCS_Pipe" Кузнецов@ПК-1\n'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "win.log"
+            path.write_bytes(prefix.encode("ascii") + b"\n" + padding.encode("ascii") + tail.encode("cp1251"))
+            from analyzer.parser import parse_log_file
+
+            parsed = parse_log_file(path)
+        event = next(item for item in parsed.events if item.kind == "out")
+        self.assertEqual(event.username, "Кузнецов")
+        self.assertEqual(event.client_host, "ПК-1")
+
+    def test_utf8_split_multibyte_and_bom(self):
+        text = "\n".join(
+            [
+                "10:00:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Wed Dec 09 2026 10:00:00 Russian Standard Time",
+                '10:05:00 (csoft) OUT: "F" Кузнецов@ПК-1',
+            ]
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            utf8 = Path(folder) / "utf8.log"
+            payload = text.encode("utf-8")
+            # Split inside the first Cyrillic letter if present near a 1MiB boundary is covered by incremental decoder.
+            utf8.write_bytes(b"\xef\xbb\xbf" + payload)
+            from analyzer.parser import parse_log_file
+
+            parsed = parse_log_file(utf8)
+            event = next(item for item in parsed.events if item.kind == "out")
+            self.assertEqual(event.username, "Кузнецов")
+
+            split = Path(folder) / "split.log"
+            letter = "Я".encode("utf-8")
+            split.write_bytes((b"a" * (1024 * 1024 - 1)) + letter + b"\n")
+            from analyzer.parser import detect_log_encoding
+
+            encoding, warning = detect_log_encoding(split)
+            self.assertEqual(encoding, "utf-8")
+            self.assertIsNone(warning)
+            self.assertIn("Я", split.read_text(encoding=encoding))
+
+            le = Path(folder) / "le.log"
+            le.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
+            parsed = parse_log_file(le)
+            event = next(item for item in parsed.events if item.kind == "out")
+            self.assertEqual(event.username, "Кузнецов")
+
+            be = Path(folder) / "be.log"
+            be.write_bytes(b"\xfe\xff" + text.encode("utf-16-be"))
+            parsed = parse_log_file(be)
+            event = next(item for item in parsed.events if item.kind == "out")
+            self.assertEqual(event.client_host, "ПК-1")
+
+            ascii_path = Path(folder) / "ascii.log"
+            ascii_path.write_text(
+                "10:00:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Wed Dec 09 2026 10:00:00 Russian Standard Time\n"
+                '10:05:00 (csoft) OUT: "F" ivanov@WS-1\n',
+                encoding="ascii",
+            )
+            parsed = parse_log_file(ascii_path)
+            event = next(item for item in parsed.events if item.kind == "out")
+            self.assertEqual(event.username, "ivanov")
+
+    def test_truncated_utf8_reports_damage(self):
+        from analyzer.parser import detect_log_encoding
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "broken.log"
+            path.write_bytes(
+                "10:00:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Wed Dec 09 2026 10:00:00 Russian Standard Time\n".encode("ascii")
+                + "Кузнецов".encode("utf-8")[:-1]
+            )
+            encoding, warning = detect_log_encoding(path)
+            self.assertIn(encoding, {"utf-8", "cp1251"})
+            self.assertTrue(warning or encoding == "cp1251")
+
+
+HEADER = [
+    "10:00:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Wed Dec 09 2026 10:00:00 Russian Standard Time",
+]
+
+
+def _sessions(lines: list[str]):
+    parsed = parse_log_text("\n".join(HEADER + lines), "s", "s.log")
+    return build_sessions(parsed.events)
+
+
+def _stream_sessions(lines: list[str]):
+    parsed = parse_log_text("\n".join(HEADER + lines), "s", "s.log")
+    builder = SessionBuilder(collect=False)
+    ready = []
+    for event in parsed.events:
+        ready.extend(builder.add(event))
+    ready.extend(builder.finish())
+    return ready, builder.orphans
+
+
+def _held(sessions) -> int:
+    return sum(item.count for item in sessions if item.status == "open")
+
+
+class LicenseCountTests(unittest.TestCase):
+    def test_partial_return_keeps_remainder_open(self):
+        sessions, orphans = _sessions(
+            [
+                '10:01:00 (csoft) OUT: "F" a@h (3 licenses)',
+                '10:02:00 (csoft) IN: "F" a@h (1 license)',
+            ]
+        )
+        self.assertEqual(orphans, {})
+        closed = [item for item in sessions if item.status == "closed"]
+        opened = [item for item in sessions if item.status == "open"]
+        self.assertEqual(sum(item.count for item in closed), 1)
+        self.assertEqual(_held(sessions), 2)
+        self.assertEqual(closed[0].start_msk, "2026-12-09T10:01:00+03:00")
+        self.assertEqual(closed[0].end_msk, "2026-12-09T10:02:00+03:00")
+        self.assertEqual(opened[0].start_msk, "2026-12-09T10:01:00+03:00")
+        self.assertEqual(opened[0].count, 2)
+
+        sessions, orphans = _sessions(
+            [
+                '10:01:00 (csoft) OUT: "F" a@h (3 licenses)',
+                '10:02:00 (csoft) IN: "F" a@h (1 license)',
+                '10:03:00 (csoft) IN: "F" a@h (2 licenses)',
+            ]
+        )
+        self.assertEqual(orphans, {})
+        self.assertEqual(_held(sessions), 0)
+        self.assertEqual(sum(item.count for item in sessions if item.status == "closed"), 3)
+        self.assertEqual(sorted(item.count for item in sessions), [1, 2])
+
+    def test_return_closes_several_checkouts_fifo(self):
+        sessions, orphans = _sessions(
+            [
+                '10:01:00 (csoft) OUT: "F" a@h (1 license)',
+                '10:02:00 (csoft) OUT: "F" a@h (2 licenses)',
+                '10:03:00 (csoft) IN: "F" a@h (3 licenses)',
+            ]
+        )
+        self.assertEqual(orphans, {})
+        self.assertEqual(_held(sessions), 0)
+        self.assertEqual([item.status for item in sessions], ["closed", "closed"])
+        self.assertEqual(sorted(item.count for item in sessions), [1, 2])
+        first = next(item for item in sessions if item.count == 1)
+        second = next(item for item in sessions if item.count == 2)
+        self.assertEqual(first.duration_sec, 120)
+        self.assertEqual(second.duration_sec, 60)
+
+    def test_return_above_remainder_is_orphan(self):
+        sessions, orphans = _sessions(
+            [
+                '10:01:00 (csoft) OUT: "F" a@h (2 licenses)',
+                '10:02:00 (csoft) IN: "F" a@h (3 licenses)',
+            ]
+        )
+        self.assertEqual(orphans, {"s": 1})
+        self.assertEqual(_held(sessions), 0)
+        self.assertEqual(sum(item.count for item in sessions if item.status == "closed"), 2)
+
+    def test_partial_return_then_shutdown_interrupts_remainder(self):
+        sessions, orphans = _sessions(
+            [
+                '10:01:00 (csoft) OUT: "F" a@h (3 licenses)',
+                '10:02:00 (csoft) IN: "F" a@h (1 license)',
+                "10:03:00 (lmgrd) EXITING DUE TO SIGNAL 15",
+            ]
+        )
+        self.assertEqual(orphans, {})
+        closed = next(item for item in sessions if item.status == "closed")
+        interrupted = next(item for item in sessions if item.status == "interrupted")
+        self.assertEqual(closed.count, 1)
+        self.assertEqual(interrupted.count, 2)
+        self.assertEqual(interrupted.end_msk, "2026-12-09T10:03:00+03:00")
+
+    def test_return_after_restart_uses_license_count(self):
+        sessions, orphans = _sessions(
+            [
+                '10:01:00 (csoft) OUT: "F" a@h (3 licenses)',
+                "10:02:00 (lmgrd) (@lmgrd-SLOG@) Start-Date: Wed Dec 09 2026 10:02:00 Russian Standard Time",
+                '10:03:00 (csoft) IN: "F" a@h (1 license)',
+                '10:04:00 (csoft) IN: "F" a@h (2 licenses)',
+            ]
+        )
+        self.assertEqual(orphans, {})
+        self.assertEqual(sessions[0].status, "interrupted")
+        self.assertEqual(sessions[0].count, 3)
+
+    def test_independent_keys_do_not_share_remainder(self):
+        sessions, orphans = _sessions(
+            [
+                '10:01:00 (csoft) OUT: "F" a@h1 (2 licenses)',
+                '10:01:00 (csoft) OUT: "G" a@h1 (2 licenses)',
+                '10:01:00 (csoft) OUT: "F" b@h2 (2 licenses)',
+                '10:02:00 (csoft) IN: "F" a@h1 (1 license)',
+            ]
+        )
+        self.assertEqual(orphans, {})
+        by_key = {(item.feature, item.username, item.client_host, item.status): item.count for item in sessions}
+        self.assertEqual(by_key[("F", "a", "h1", "closed")], 1)
+        self.assertEqual(by_key[("F", "a", "h1", "open")], 1)
+        self.assertEqual(by_key[("G", "a", "h1", "open")], 2)
+        self.assertEqual(by_key[("F", "b", "h2", "open")], 2)
+
+    def test_stream_and_collect_match_on_partial_returns(self):
+        lines = [
+            '10:01:00 (csoft) OUT: "F" a@h (3 licenses)',
+            '10:02:00 (csoft) IN: "F" a@h (1 license)',
+            '10:03:00 (csoft) OUT: "F" a@h (1 license)',
+            '10:04:00 (csoft) IN: "F" a@h (3 licenses)',
+        ]
+        collected, orphans = _sessions(lines)
+        streamed, stream_orphans = _stream_sessions(lines)
+        self.assertEqual(orphans, {})
+        self.assertEqual(stream_orphans, 0)
+        self.assertEqual(
+            sorted((item.status, item.count, item.start_msk, item.end_msk) for item in collected),
+            sorted((item.status, item.count, item.start_msk, item.end_msk) for item in streamed),
+        )
 
 
 if __name__ == "__main__":

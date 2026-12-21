@@ -1,7 +1,8 @@
 """PostgreSQL: схема, асинхронная загрузка и чтение сводки.
 
 Повторный разбор того же журнала не плодит строки: событие узнаётся по ключу
-из сервера, строки, вида и участников. Сеансы файла пересобираются целиком.
+из сервера, поколения файла, строки, вида и участников. Сеансы сервера
+пересобираются по полной сохранённой истории.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from psycopg import AsyncConnection, sql
 
 from analyzer.models import USER_KINDS, LogEvent, Session
 from analyzer.paths import admin_url, database_url
+from analyzer.indexes import CORE_INDEXES
 
 STATEMENTS = [
     """
@@ -57,7 +59,9 @@ STATEMENTS = [
         count INTEGER NOT NULL,
         reason TEXT,
         error_code TEXT,
-        raw TEXT
+        raw TEXT,
+        generation INTEGER NOT NULL DEFAULT 0,
+        record_no INTEGER NOT NULL DEFAULT 0
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_events_msk ON events (ts_msk)",
@@ -88,7 +92,7 @@ STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_sessions_start ON sessions (start_msk)",
     "CREATE INDEX IF NOT EXISTS idx_sessions_feature ON sessions (server_id, feature)",
     "CREATE INDEX IF NOT EXISTS idx_sessions_server ON sessions (server_id)",
-]
+] + [item.statement() for item in CORE_INDEXES]
 
 _STAGE = """
 CREATE TEMP TABLE IF NOT EXISTS event_stage (
@@ -111,7 +115,9 @@ CREATE TEMP TABLE IF NOT EXISTS event_stage (
     count INTEGER,
     reason TEXT,
     error_code TEXT,
-    raw TEXT
+    raw TEXT,
+    generation INTEGER,
+    record_no INTEGER
 ) ON COMMIT PRESERVE ROWS
 """
 
@@ -138,7 +144,7 @@ CREATE TEMP TABLE IF NOT EXISTS session_stage (
 _EVENT_COLUMNS = (
     "event_key, server_id, line_no, ts_utc, ts_msk, ts_local, offset_minutes, "
     "tz_label, tz_source, daemon, kind, feature, username, username_fold, "
-    "client_host, client_host_fold, count, reason, error_code, raw"
+    "client_host, client_host_fold, count, reason, error_code, raw, generation, record_no"
 )
 
 _INSERT_EVENTS = f"""
@@ -147,6 +153,31 @@ SELECT DISTINCT ON (event_key) {_EVENT_COLUMNS}
 FROM event_stage
 ORDER BY event_key
 ON CONFLICT (event_key) DO NOTHING
+"""
+
+_UPDATE_EVENTS = f"""
+INSERT INTO events ({_EVENT_COLUMNS})
+SELECT DISTINCT ON (event_key) {_EVENT_COLUMNS}
+FROM event_stage
+ORDER BY event_key
+ON CONFLICT (event_key) DO UPDATE SET
+    ts_utc = EXCLUDED.ts_utc,
+    ts_msk = EXCLUDED.ts_msk,
+    ts_local = EXCLUDED.ts_local,
+    offset_minutes = EXCLUDED.offset_minutes,
+    tz_label = EXCLUDED.tz_label,
+    tz_source = EXCLUDED.tz_source,
+    daemon = EXCLUDED.daemon,
+    kind = EXCLUDED.kind,
+    feature = EXCLUDED.feature,
+    username = EXCLUDED.username,
+    username_fold = EXCLUDED.username_fold,
+    client_host = EXCLUDED.client_host,
+    client_host_fold = EXCLUDED.client_host_fold,
+    count = EXCLUDED.count,
+    reason = EXCLUDED.reason,
+    error_code = EXCLUDED.error_code,
+    raw = EXCLUDED.raw
 """
 
 _INSERT_SESSIONS = """
@@ -215,6 +246,7 @@ def event_key_from_fields(
     count: int,
     error_code: str | None,
     reason: str | None,
+    generation: int = 0,
 ) -> str:
     parts = [
         server_id,
@@ -228,27 +260,26 @@ def event_key_from_fields(
         error_code or "",
         reason or "",
     ]
+    if generation:
+        parts.append(str(generation))
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
 
 
+def physical_event_key(server_id: str, generation: int, line_no: int, record_no: int) -> str:
+    """Ключ исходной записи: сервер, поколение файла, строка и номер записи в ней."""
+    payload = f"{server_id}\0{int(generation)}\0{int(line_no)}\0{int(record_no)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def event_key(event: LogEvent) -> str:
-    return event_key_from_fields(
-        event.server_id,
-        event.line_no,
-        event.kind,
-        event.ts_utc,
-        event.feature,
-        event.username,
-        event.client_host,
-        event.count,
-        event.error_code,
-        event.reason,
-    )
+    return physical_event_key(event.server_id, event.generation, event.line_no, event.record_no)
 
 
-def connect(database: object | None = None, *, readonly: bool = False) -> psycopg.Connection:
+def connect(database: object | None = None, *, readonly: bool = False, schema: bool = True) -> psycopg.Connection:
     del readonly
     connection = psycopg.connect(resolve_url(database), row_factory=flex_row, autocommit=True)
+    if not schema:
+        return connection
     try:
         ensure_schema(connection)
     except Exception:
@@ -263,9 +294,133 @@ def resolve_url(database: object | None = None) -> str:
     return database_url()
 
 
+def _schema_current(connection) -> bool:
+    row = connection.execute(
+        """
+        SELECT
+            EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'events' AND column_name = 'generation'
+            ),
+            EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_events_history'),
+            EXISTS (
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = 'public' AND table_name = 'ingest_state'
+            )
+        """
+    ).fetchone()
+    if row is None:
+        return False
+    values = list(row.values()) if hasattr(row, "values") else list(row)
+    return all(values)
+
+
 def ensure_schema(connection: psycopg.Connection) -> None:
+    if _schema_current(connection):
+        _ensure_ingest_fingerprint(connection)
+        _ensure_record_identity(connection)
+        from analyzer.aggregates import ensure_aggregate_schema
+
+        ensure_aggregate_schema(connection)
+        return
+    connection.execute("SELECT pg_advisory_lock(872014, 0)")
+    try:
+        if not _schema_current(connection):
+            _ensure_schema_locked(connection)
+        _ensure_ingest_fingerprint(connection)
+        _ensure_record_identity(connection)
+        from analyzer.aggregates import ensure_aggregate_schema
+
+        ensure_aggregate_schema(connection)
+    finally:
+        connection.execute("SELECT pg_advisory_unlock(872014, 0)")
+
+
+def _ensure_schema_locked(connection: psycopg.Connection) -> None:
     for statement in STATEMENTS:
         connection.execute(statement)
+    connection.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS generation INTEGER NOT NULL DEFAULT 0")
+    connection.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS record_no INTEGER NOT NULL DEFAULT 0")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_events_server_order ON events (server_id, ts_utc, generation, line_no)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_events_history ON events (server_id, generation, line_no, event_key)"
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ingest_state (
+            server_id TEXT PRIMARY KEY,
+            generation INTEGER NOT NULL,
+            head_hash TEXT,
+            file_size BIGINT,
+            last_line_no INTEGER,
+            complete INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT,
+            content_hash TEXT,
+            parser_version TEXT
+        )
+        """
+    )
+    _ensure_record_identity(connection)
+    _ensure_ingest_fingerprint(connection)
+
+
+def _ingest_fingerprint_ready(connection) -> bool:
+    row = connection.execute(
+        """
+        SELECT COUNT(*)
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'ingest_state'
+          AND column_name IN ('content_hash', 'parser_version')
+        """
+    ).fetchone()
+    if row is None:
+        return False
+    value = row[0] if not hasattr(row, "values") else list(row.values())[0]
+    return int(value or 0) == 2
+
+
+def _ensure_ingest_fingerprint(connection) -> None:
+    if _ingest_fingerprint_ready(connection):
+        return
+    connection.execute("ALTER TABLE ingest_state ADD COLUMN IF NOT EXISTS content_hash TEXT")
+    connection.execute("ALTER TABLE ingest_state ADD COLUMN IF NOT EXISTS parser_version TEXT")
+
+
+def _ensure_record_identity(connection) -> None:
+    ready = connection.execute(
+        """
+        SELECT
+            EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'events' AND column_name = 'record_no'
+            ),
+            EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'events_physical_uidx')
+        """
+    ).fetchone()
+    values = list(ready.values()) if hasattr(ready, "values") else list(ready or [])
+    if values and values[0] and values[1]:
+        return
+    connection.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS record_no INTEGER NOT NULL DEFAULT 0")
+    connection.execute("ALTER TABLE ingest_state ADD COLUMN IF NOT EXISTS source_path TEXT")
+    conflict = connection.execute(
+        """
+        SELECT 1
+        FROM events
+        GROUP BY server_id, generation, line_no, record_no
+        HAVING COUNT(*) > 1
+        LIMIT 1
+        """
+    ).fetchone()
+    if conflict is None:
+        connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS events_physical_uidx
+            ON events (server_id, generation, line_no, record_no)
+            """
+        )
 
 
 def ensure_database(name: str) -> None:
@@ -279,29 +434,141 @@ def ensure_database(name: str) -> None:
 def reset_database(database: object | None = None) -> None:
     connection = connect(database)
     try:
-        connection.execute("TRUNCATE events, sessions, servers, meta RESTART IDENTITY")
+        tables = ["events", "sessions", "servers", "meta", "ingest_state"]
+        for name in ("event_daily", "event_hourly", "user_daily", "session_daily", "llm_reports"):
+            exists = connection.execute(
+                "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = %s",
+                (name,),
+            ).fetchone()
+            if exists:
+                tables.append(name)
+        connection.execute("TRUNCATE " + ", ".join(tables) + " RESTART IDENTITY")
     finally:
         connection.close()
 
 
-async def async_connect() -> AsyncConnection:
+async def async_connect(*, schema: bool = True) -> AsyncConnection:
     connection = await psycopg.AsyncConnection.connect(database_url(), autocommit=False)
+    if not schema:
+        return connection
+    current = await connection.execute(
+        """
+        SELECT
+            EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'events' AND column_name = 'generation'
+            ),
+            EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_events_history'),
+            EXISTS (
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = 'public' AND table_name = 'ingest_state'
+            )
+        """
+    )
+    flags = await current.fetchone()
+    if flags and all(flags):
+        ready = await connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND table_name = 'ingest_state'
+              AND column_name IN ('content_hash', 'parser_version')
+            """
+        )
+        ready_row = await ready.fetchone()
+        if not ready_row or int(ready_row[0] or 0) != 2:
+            await connection.execute("ALTER TABLE ingest_state ADD COLUMN IF NOT EXISTS content_hash TEXT")
+            await connection.execute("ALTER TABLE ingest_state ADD COLUMN IF NOT EXISTS parser_version TEXT")
+        identity = await connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'events_physical_uidx')"
+        )
+        identity_row = await identity.fetchone()
+        if not identity_row or not identity_row[0]:
+            await connection.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS record_no INTEGER NOT NULL DEFAULT 0")
+            await connection.execute("ALTER TABLE ingest_state ADD COLUMN IF NOT EXISTS source_path TEXT")
+            conflict = await connection.execute(
+                """
+                SELECT 1 FROM events
+                GROUP BY server_id, generation, line_no, record_no
+                HAVING COUNT(*) > 1
+                LIMIT 1
+                """
+            )
+            if await conflict.fetchone() is None:
+                await connection.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS events_physical_uidx
+                    ON events (server_id, generation, line_no, record_no)
+                    """
+                )
+        await connection.execute("DROP TABLE IF EXISTS event_stage")
+        await connection.execute("DROP TABLE IF EXISTS session_stage")
+        await connection.execute(_STAGE)
+        await connection.execute(_SESSION_STAGE)
+        from analyzer.aggregates import AGGREGATE_STATEMENTS
+
+        for statement in AGGREGATE_STATEMENTS:
+            await connection.execute(statement)
+        await connection.commit()
+        return connection
+    await connection.execute("SELECT pg_advisory_lock(872014, 0)")
     for statement in STATEMENTS:
         await connection.execute(statement)
+    await connection.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS generation INTEGER NOT NULL DEFAULT 0")
+    await connection.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS record_no INTEGER NOT NULL DEFAULT 0")
+    await connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_events_server_order ON events (server_id, ts_utc, generation, line_no)"
+    )
+    await connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_events_history ON events (server_id, generation, line_no, event_key)"
+    )
+    await connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ingest_state (
+            server_id TEXT PRIMARY KEY,
+            generation INTEGER NOT NULL,
+            head_hash TEXT,
+            file_size BIGINT,
+            last_line_no INTEGER,
+            complete INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT,
+            content_hash TEXT,
+            parser_version TEXT
+        )
+        """
+    )
+    await connection.execute("ALTER TABLE ingest_state ADD COLUMN IF NOT EXISTS content_hash TEXT")
+    await connection.execute("ALTER TABLE ingest_state ADD COLUMN IF NOT EXISTS parser_version TEXT")
+    await connection.execute("ALTER TABLE ingest_state ADD COLUMN IF NOT EXISTS source_path TEXT")
+    await connection.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS events_physical_uidx
+        ON events (server_id, generation, line_no, record_no)
+        """
+    )
+    await connection.execute("DROP TABLE IF EXISTS event_stage")
+    await connection.execute("DROP TABLE IF EXISTS session_stage")
     await connection.execute(_STAGE)
     await connection.execute(_SESSION_STAGE)
+    from analyzer.aggregates import AGGREGATE_STATEMENTS
+
+    for statement in AGGREGATE_STATEMENTS:
+        await connection.execute(statement)
+    await connection.commit()
+    await connection.execute("SELECT pg_advisory_unlock(872014, 0)")
     await connection.commit()
     return connection
 
 
-async def copy_events(connection: AsyncConnection, events: Sequence[LogEvent]) -> int:
+async def copy_events(connection: AsyncConnection, events: Sequence[LogEvent], *, replace: bool = False) -> int:
     if not events:
         return 0
     async with connection.cursor() as cursor:
         async with cursor.copy(f"COPY event_stage ({_EVENT_COLUMNS}) FROM STDIN") as copy:
             for event in events:
                 await copy.write_row(_event_tuple(event))
-        await cursor.execute(_INSERT_EVENTS)
+        await cursor.execute(_UPDATE_EVENTS if replace else _INSERT_EVENTS)
         inserted = cursor.rowcount or 0
         await cursor.execute("DELETE FROM event_stage")
     return inserted
@@ -406,6 +673,8 @@ def _event_tuple(event: LogEvent) -> tuple:
         event.reason,
         event.error_code,
         raw,
+        event.generation,
+        event.record_no,
     )
 
 
@@ -427,3 +696,295 @@ def _session_tuple(session: Session) -> tuple:
         session.duration_sec,
         session.status,
     )
+
+
+def event_signature(event: LogEvent) -> tuple:
+    return (
+        event.kind,
+        event.ts_utc or "",
+        event.feature or "",
+        (event.username or "").casefold(),
+        (event.client_host or "").casefold(),
+        int(event.count or 0),
+        event.error_code or "",
+        event.reason or "",
+    )
+
+
+def row_signature(row: dict) -> tuple:
+    return (
+        row.get("kind") or "",
+        row.get("ts_utc") or "",
+        row.get("feature") or "",
+        (row.get("username") or "").casefold(),
+        (row.get("client_host") or "").casefold(),
+        int(row.get("count") or 0),
+        row.get("error_code") or "",
+        row.get("reason") or "",
+    )
+
+
+def event_from_row(row: dict, source_file: str) -> LogEvent:
+    return LogEvent(
+        server_id=row["server_id"],
+        source_file=source_file,
+        line_no=int(row["line_no"] or 0),
+        ts_utc=row["ts_utc"] or "",
+        ts_msk=row["ts_msk"] or "",
+        ts_local=row["ts_local"] or "",
+        offset_minutes=int(row["offset_minutes"] or 0),
+        tz_label=row["tz_label"] or "",
+        tz_source=row["tz_source"] or "",
+        daemon=row["daemon"] or "",
+        kind=row["kind"],
+        feature=row["feature"],
+        username=row["username"],
+        client_host=row["client_host"],
+        count=int(row["count"] or 0),
+        reason=row["reason"],
+        error_code=row["error_code"],
+        raw=row["raw"] or "",
+        generation=int(row.get("generation") or 0),
+        record_no=int(row.get("record_no") or 0),
+    )
+
+
+async def lock_server(connection: AsyncConnection, server_id: str) -> None:
+    await connection.execute("SELECT pg_advisory_lock(872014, hashtext(%s))", (server_id,))
+
+
+async def unlock_server(connection: AsyncConnection, server_id: str) -> None:
+    await connection.execute("SELECT pg_advisory_unlock(872014, hashtext(%s))", (server_id,))
+
+
+async def load_ingest_state(connection: AsyncConnection, server_id: str) -> dict | None:
+    cursor = await connection.execute(
+        """
+        SELECT server_id, generation, head_hash, file_size, last_line_no, complete, updated_at,
+               content_hash, parser_version, source_path
+        FROM ingest_state WHERE server_id = %s
+        """,
+        (server_id,),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    names = [
+        "server_id", "generation", "head_hash", "file_size", "last_line_no", "complete", "updated_at",
+        "content_hash", "parser_version", "source_path",
+    ]
+    return dict(zip(names, row))
+
+
+async def save_ingest_state(connection: AsyncConnection, row: dict) -> None:
+    await connection.execute(
+        """
+        INSERT INTO ingest_state (
+            server_id, generation, head_hash, file_size, last_line_no, complete, updated_at,
+            content_hash, parser_version, source_path
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (server_id) DO UPDATE SET
+            generation = EXCLUDED.generation,
+            head_hash = EXCLUDED.head_hash,
+            file_size = EXCLUDED.file_size,
+            last_line_no = EXCLUDED.last_line_no,
+            complete = EXCLUDED.complete,
+            updated_at = EXCLUDED.updated_at,
+            content_hash = EXCLUDED.content_hash,
+            parser_version = EXCLUDED.parser_version,
+            source_path = EXCLUDED.source_path
+        """,
+        (
+            row["server_id"],
+            row["generation"],
+            row.get("head_hash"),
+            row.get("file_size"),
+            row.get("last_line_no"),
+            row.get("complete", 0),
+            row.get("updated_at"),
+            row.get("content_hash"),
+            row.get("parser_version"),
+            row.get("source_path"),
+        ),
+    )
+
+
+async def load_server_event_rows(connection: AsyncConnection, server_id: str) -> list[dict]:
+    cursor = await connection.execute(
+        """
+        SELECT server_id, line_no, ts_utc, ts_msk, ts_local, offset_minutes, tz_label, tz_source,
+               daemon, kind, feature, username, client_host, count, reason, error_code, raw, generation, record_no
+        FROM events
+        WHERE server_id = %s
+        ORDER BY generation, line_no, record_no, event_key
+        """,
+        (server_id,),
+    )
+    rows = await cursor.fetchall()
+    names = [
+        "server_id", "line_no", "ts_utc", "ts_msk", "ts_local", "offset_minutes", "tz_label", "tz_source",
+        "daemon", "kind", "feature", "username", "client_host", "count", "reason", "error_code", "raw", "generation",
+        "record_no",
+    ]
+    return [dict(zip(names, row)) for row in rows]
+
+
+async def replace_sessions_for_server(connection: AsyncConnection, server_id: str, sessions: list[Session]) -> None:
+    await connection.execute("DELETE FROM sessions WHERE server_id = %s", (server_id,))
+    if not sessions:
+        return
+    async with connection.cursor() as cursor:
+        async with cursor.copy(
+            """
+            COPY sessions (
+                server_id, feature, username, username_fold, client_host, client_host_fold,
+                count, start_utc, end_utc, start_msk, end_msk, effective_end_msk,
+                effective_end_utc, duration_sec, status
+            ) FROM STDIN
+            """
+        ) as copy:
+            for session in sessions:
+                await copy.write_row(_session_tuple(session))
+
+
+def load_server_event_rows_sync(connection: psycopg.Connection, server_id: str) -> list[dict]:
+    rows = connection.execute(
+        """
+        SELECT server_id, line_no, ts_utc, ts_msk, ts_local, offset_minutes, tz_label, tz_source,
+               daemon, kind, feature, username, client_host, count, reason, error_code, raw, generation, record_no
+        FROM events
+        WHERE server_id = %s
+        ORDER BY generation, line_no, record_no, event_key
+        """,
+        (server_id,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+_EVENT_HISTORY_SQL = """
+        SELECT server_id, line_no, ts_utc, ts_msk, ts_local, offset_minutes, tz_label, tz_source,
+               daemon, kind, feature, username, client_host, count, reason, error_code, raw, generation, record_no
+        FROM events
+        WHERE server_id = %s
+        ORDER BY generation, line_no, record_no, event_key
+"""
+_EVENT_HISTORY_NAMES = [
+    "server_id", "line_no", "ts_utc", "ts_msk", "ts_local", "offset_minutes", "tz_label", "tz_source",
+    "daemon", "kind", "feature", "username", "client_host", "count", "reason", "error_code", "raw", "generation",
+    "record_no",
+]
+
+
+async def iter_server_event_rows(connection: AsyncConnection, server_id: str):
+    async with connection.cursor(name="server_event_history") as cursor:
+        cursor.itersize = 4000
+        await cursor.execute(_EVENT_HISTORY_SQL, (server_id,))
+        async for row in cursor:
+            yield dict(zip(_EVENT_HISTORY_NAMES, row))
+
+
+_USER_SIG_SQL = """
+        SELECT kind, ts_utc, feature, username, client_host, count, error_code, reason
+        FROM events
+        WHERE server_id = %s AND kind = ANY(%s)
+        ORDER BY generation, line_no, record_no, event_key
+"""
+
+
+async def iter_server_user_records(connection: AsyncConnection, server_id: str):
+    cursor_sql = """
+        SELECT kind, ts_utc, feature, username, client_host, count, error_code, reason, line_no, record_no
+        FROM events
+        WHERE server_id = %s AND kind = ANY(%s)
+        ORDER BY generation, line_no, record_no, event_key
+    """
+    async with connection.cursor(name="server_user_records") as cursor:
+        cursor.itersize = 4000
+        await cursor.execute(cursor_sql, (server_id, list(USER_KINDS)))
+        async for row in cursor:
+            signature = (
+                row[0] or "",
+                row[1] or "",
+                row[2] or "",
+                (row[3] or "").casefold(),
+                (row[4] or "").casefold(),
+                int(row[5] or 0),
+                row[6] or "",
+                row[7] or "",
+            )
+            yield signature, int(row[8] or 0), int(row[9] or 0)
+
+
+async def iter_server_user_signatures(connection: AsyncConnection, server_id: str):
+    async with connection.cursor(name="server_user_signatures") as cursor:
+        cursor.itersize = 4000
+        await cursor.execute(_USER_SIG_SQL, (server_id, list(USER_KINDS)))
+        async for row in cursor:
+            yield (
+                row[0] or "",
+                row[1] or "",
+                row[2] or "",
+                (row[3] or "").casefold(),
+                (row[4] or "").casefold(),
+                int(row[5] or 0),
+                row[6] or "",
+                row[7] or "",
+            )
+
+
+async def count_server_events(connection: AsyncConnection, server_id: str) -> tuple[int, int]:
+    cursor = await connection.execute(
+        """
+        SELECT COUNT(*), COUNT(*) FILTER (WHERE kind = ANY(%s))
+        FROM events
+        WHERE server_id = %s
+        """,
+        (list(USER_KINDS), server_id),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return 0, 0
+    return int(row[0] or 0), int(row[1] or 0)
+
+
+async def publish_staged_sessions(connection: AsyncConnection, server_id: str) -> None:
+    await connection.execute("DELETE FROM sessions WHERE server_id = %s", (server_id,))
+    await connection.execute(_INSERT_SESSIONS, (server_id,))
+    await connection.execute("DELETE FROM session_stage WHERE server_id = %s", (server_id,))
+
+
+def ingest_lock_held(connection: psycopg.Connection) -> bool:
+    row = connection.execute(
+        """
+        SELECT 1
+        FROM pg_locks
+        WHERE locktype = 'advisory'
+          AND classid = 872014
+          AND objid = 1
+          AND granted
+        LIMIT 1
+        """
+    ).fetchone()
+    return row is not None
+
+
+def iter_server_event_rows_sync(connection: psycopg.Connection, server_id: str):
+    previous = connection.autocommit
+    if previous:
+        connection.autocommit = False
+    try:
+        with connection.cursor(name="server_event_history_sync") as cursor:
+            cursor.itersize = 4000
+            cursor.execute(_EVENT_HISTORY_SQL, (server_id,))
+            for row in cursor:
+                yield dict(row)
+    finally:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        if previous:
+            try:
+                connection.autocommit = True
+            except Exception:
+                pass

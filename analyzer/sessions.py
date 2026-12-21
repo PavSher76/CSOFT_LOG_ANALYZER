@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime
 
 from analyzer.models import LogEvent, Session
@@ -16,7 +17,7 @@ def build_sessions(events: list[LogEvent]) -> tuple[list[Session], dict[str, int
     sessions: list[Session] = []
     orphans: dict[str, int] = {}
     for server_id, server_events in by_server.items():
-        server_events.sort(key=lambda item: (item.line_no, item.ts_utc or ""))
+        server_events.sort(key=lambda item: (item.line_no, getattr(item, "record_no", 0), item.ts_utc or ""))
         builder = SessionBuilder()
         for event in server_events:
             builder.add(event)
@@ -25,6 +26,19 @@ def build_sessions(events: list[LogEvent]) -> tuple[list[Session], dict[str, int
         if builder.orphans:
             orphans[server_id] = builder.orphans
     return sessions, orphans
+
+
+def rebuild_sessions(events: list[LogEvent]) -> tuple[list[Session], int]:
+    """Собирает сеансы сервера по полной истории, сохраняя поколения журнала."""
+    ordered = sorted(
+        events,
+        key=lambda item: (getattr(item, "generation", 0), item.line_no, getattr(item, "record_no", 0), item.ts_utc or ""),
+    )
+    builder = SessionBuilder()
+    for event in ordered:
+        builder.add(event)
+    last_utc, last_msk = _last_stamp(ordered)
+    return builder.finish(last_utc, last_msk), builder.orphans
 
 
 class SessionBuilder:
@@ -54,17 +68,7 @@ class SessionBuilder:
             if self.collect:
                 self.sessions.append(session)
         elif event.kind == "in":
-            key = _key(event)
-            queue = self.open_queues.get(key)
-            if queue:
-                session = queue.pop(0)
-                _close(session, event, "closed")
-                if not self.collect:
-                    self._ready.append(session)
-            elif self.held.get(key, 0) > 0:
-                self.held[key] -= 1
-            else:
-                self.orphans += 1
+            self._return(event)
         elif event.kind in {"shutdown", "started"}:
             self._interrupt(event)
         ready = self._ready
@@ -91,11 +95,40 @@ class SessionBuilder:
         self._ready = []
         return ready
 
+    def _return(self, event: LogEvent) -> None:
+        remaining = max(1, event.count)
+        key = _key(event)
+        queue = self.open_queues.get(key)
+        while remaining > 0 and queue:
+            session = queue[0]
+            take = min(session.count, remaining)
+            if take == session.count:
+                queue.pop(0)
+                _close(session, event, "closed")
+                if not self.collect:
+                    self._ready.append(session)
+            else:
+                closed = replace(session, count=take)
+                _close(closed, event, "closed")
+                session.count -= take
+                if self.collect:
+                    self.sessions.append(closed)
+                else:
+                    self._ready.append(closed)
+            remaining -= take
+        held = self.held.get(key, 0)
+        if remaining > 0 and held > 0:
+            take = min(held, remaining)
+            self.held[key] = held - take
+            remaining -= take
+        if remaining:
+            self.orphans += remaining
+
     def _interrupt(self, event: LogEvent) -> None:
         for key, queue in list(self.open_queues.items()):
             for session in queue:
                 _close(session, event, "interrupted")
-                self.held[key] += 1
+                self.held[key] += session.count
                 if not self.collect:
                     self._ready.append(session)
             queue.clear()

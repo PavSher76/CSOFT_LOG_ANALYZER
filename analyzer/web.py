@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from analyzer.advice import advise
+from analyzer.analytics import analytics, ranking_page
 from analyzer.capacity import assess
+from analyzer.deep_advice import cancel_job, job_status, latest_report, render_markdown, start_report
+from analyzer.insights import denial_report, event_page, export_summary_csv, lifecycle_report, pools_report
 from analyzer.ollama_client import status as llm_status
 from analyzer.service import (
     concurrency,
@@ -20,6 +24,7 @@ from analyzer.service import (
     query_from_values,
     session_rows,
     start_ingest,
+    stop_ingest,
     summary,
     timeline,
     user_events,
@@ -35,8 +40,12 @@ async def _lifespan(_app: FastAPI):
 
     connection = await async_connect()
     await connection.close()
-    start_ingest()
-    yield
+    if os.environ.get("ANALYZER_INGEST") == "1":
+        start_ingest()
+    try:
+        yield
+    finally:
+        stop_ingest()
 
 
 app = FastAPI(title="Лицензии Model Studio", lifespan=_lifespan)
@@ -55,6 +64,11 @@ def index() -> FileResponse:
     return FileResponse(STATIC / "index.html")
 
 
+@app.get("/analytics")
+def analytics_page() -> FileResponse:
+    return FileResponse(STATIC / "analytics.html")
+
+
 def _query(
     from_: str | None,
     to: str | None,
@@ -62,13 +76,156 @@ def _query(
     feature: str | None,
     user: str | None,
     exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
+    detail: str | None = None,
 ):
-    return query_from_values(from_=from_, to=to, servers=servers, feature=feature, user=user, exact=exact)
+    return query_from_values(
+        from_=from_,
+        to=to,
+        servers=servers,
+        feature=feature,
+        user=user,
+        exact=exact,
+        denial_class=denial_class,
+        period=period,
+        detail=detail,
+    )
 
 
 @app.get("/api/meta")
 def api_meta() -> dict:
     return meta(None)
+
+
+@app.get("/api/analytics")
+def api_analytics(
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    servers: str | None = None,
+    feature: str | None = None,
+    user: str | None = None,
+    exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
+    detail: str | None = None,
+) -> dict:
+    try:
+        query = _query(from_, to, servers, feature, user, exact, denial_class, period, detail)
+    except ValueError as exc:
+        raise HTTPException(422, "Некорректный период") from exc
+    return analytics(None, query)
+
+
+def _report_query(
+    from_: str | None,
+    to: str | None,
+    servers: str | None,
+    feature: str | None,
+    user: str | None,
+    exact: str | None,
+    denial_class: str | None,
+    period: str | None,
+    detail: str | None,
+):
+    try:
+        return _query(from_, to, servers, feature, user, exact, denial_class, period, detail)
+    except ValueError as exc:
+        raise HTTPException(422, "Некорректный период") from exc
+
+
+@app.get("/api/analytics/denials")
+def api_analytics_denials(
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    servers: str | None = None,
+    feature: str | None = None,
+    user: str | None = None,
+    exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
+    detail: str | None = None,
+) -> dict:
+    return denial_report(None, _report_query(from_, to, servers, feature, user, exact, denial_class, period, detail))
+
+
+@app.get("/api/analytics/lifecycle")
+def api_analytics_lifecycle(
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    servers: str | None = None,
+    feature: str | None = None,
+    user: str | None = None,
+    exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
+    detail: str | None = None,
+) -> dict:
+    return lifecycle_report(None, _report_query(from_, to, servers, feature, user, exact, denial_class, period, detail))
+
+
+@app.get("/api/analytics/pools")
+def api_analytics_pools(
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    servers: str | None = None,
+    feature: str | None = None,
+    user: str | None = None,
+    exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
+    detail: str | None = None,
+) -> dict:
+    return pools_report(None, _report_query(from_, to, servers, feature, user, exact, denial_class, period, detail))
+
+
+@app.get("/api/analytics/events")
+def api_analytics_events(
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    servers: str | None = None,
+    feature: str | None = None,
+    user: str | None = None,
+    exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
+    detail: str | None = None,
+    kind: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict:
+    return event_page(
+        None,
+        _report_query(from_, to, servers, feature, user, exact, denial_class, period, detail),
+        kind=kind,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/analytics/ranking")
+def api_analytics_ranking(
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    servers: str | None = None,
+    feature: str | None = None,
+    user: str | None = None,
+    exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
+    kind: str = "users",
+    offset: int = 0,
+    limit: int = 50,
+    sort: str = "attempts",
+) -> dict:
+    return ranking_page(
+        None,
+        _report_query(from_, to, servers, feature, user, exact, denial_class, period, None),
+        kind=kind,
+        offset=offset,
+        limit=limit,
+        sort=sort,
+    )
 
 
 @app.get("/api/summary")
@@ -122,8 +279,10 @@ def api_events(
     servers: str | None = None,
     feature: str | None = None,
     exact: str | None = None,
+    limit: int = 500,
+    offset: int = 0,
 ) -> dict:
-    return user_events(None, _query(from_, to, servers, feature, None, exact))
+    return user_events(None, _query(from_, to, servers, feature, None, exact), limit=limit, offset=offset)
 
 
 @app.get("/api/capacity")
@@ -182,12 +341,85 @@ def api_export(
     servers: str | None = None,
     feature: str | None = None,
     user: str | None = None,
+    exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
 ) -> StreamingResponse:
     return StreamingResponse(
-        export_csv(None, _query(from_, to, servers, feature, user)),
+        export_csv(None, _query(from_, to, servers, feature, user, exact, denial_class, period)),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": "attachment; filename=modelstudio-licenses-msk.csv"},
     )
+
+
+@app.get("/api/export/summary.csv")
+def api_export_summary(
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    servers: str | None = None,
+    feature: str | None = None,
+    user: str | None = None,
+    exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
+) -> StreamingResponse:
+    return StreamingResponse(
+        export_summary_csv(None, _query(from_, to, servers, feature, user, exact, denial_class, period)),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=modelstudio-analytics-summary.csv"},
+    )
+
+
+@app.post("/api/llm/report")
+def api_llm_report_start(
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    servers: str | None = None,
+    feature: str | None = None,
+    user: str | None = None,
+    exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
+) -> dict:
+    return start_report(None, _report_query(from_, to, servers, feature, user, exact, denial_class, period, None))
+
+
+@app.get("/api/llm/report")
+def api_llm_report_latest(
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    servers: str | None = None,
+    feature: str | None = None,
+    user: str | None = None,
+    exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
+) -> dict:
+    return latest_report(None, _report_query(from_, to, servers, feature, user, exact, denial_class, period, None))
+
+
+@app.get("/api/llm/report/{job_id}")
+def api_llm_report_job(job_id: str) -> dict:
+    payload = job_status(job_id)
+    if payload is None:
+        raise HTTPException(404, "Задача не найдена")
+    return payload
+
+
+@app.post("/api/llm/report/{job_id}/cancel")
+def api_llm_report_cancel(job_id: str) -> dict:
+    return cancel_job(job_id)
+
+
+@app.get("/api/llm/report/{job_id}/markdown")
+def api_llm_report_markdown(job_id: str):
+    payload = job_status(job_id)
+    if payload is None:
+        stored = None
+        raise HTTPException(404, "Задача не найдена")
+    from fastapi.responses import PlainTextResponse
+
+    return PlainTextResponse(render_markdown(payload), media_type="text/markdown; charset=utf-8")
 
 
 @app.post("/api/reload")

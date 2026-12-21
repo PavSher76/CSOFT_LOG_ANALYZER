@@ -26,12 +26,12 @@ def log_dir() -> Path:
 def database_url() -> str:
     return os.environ.get(
         "DATABASE_URL",
-        "postgresql://analyzer:analyzer@127.0.0.1:5432/analyzer",
+        "postgresql://analyzer:analyzer@127.0.0.1:5432/analyzer_full",
     )
 
 
 def admin_url() -> str:
     return os.environ.get(
         "DATABASE_ADMIN_URL",
-        "postgresql://analyzer:analyzer@127.0.0.1:5432/analyzer",
+        "postgresql://analyzer:analyzer@127.0.0.1:5432/postgres",
     )

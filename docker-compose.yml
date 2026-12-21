@@ -1,16 +1,57 @@
 services:
   postgres:
     image: postgres:16-alpine
+    cpus: "5"
+    mem_limit: 8g
+    shm_size: 1gb
+    command:
+      - postgres
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=6GB
+      - -c
+      - maintenance_work_mem=1GB
+      - -c
+      - work_mem=64MB
+      - -c
+      - wal_buffers=64MB
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - min_wal_size=1GB
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - wal_compression=on
+      - -c
+      - max_worker_processes=8
+      - -c
+      - max_parallel_workers=8
+      - -c
+      - max_parallel_workers_per_gather=4
+      - -c
+      - max_parallel_maintenance_workers=4
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - maintenance_io_concurrency=200
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - huge_pages=off
     environment:
       POSTGRES_USER: analyzer
       POSTGRES_PASSWORD: analyzer
-      POSTGRES_DB: analyzer
+      POSTGRES_DB: analyzer_full
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U analyzer -d analyzer"]
+      test: ["CMD-SHELL", "pg_isready -U analyzer -d analyzer_full"]
       interval: 3s
       timeout: 5s
       retries: 20
@@ -20,8 +61,8 @@ services:
     ports:
       - "8765:8765"
     environment:
-      DATABASE_URL: postgresql://analyzer:analyzer@postgres:5432/analyzer
-      DATABASE_ADMIN_URL: postgresql://analyzer:analyzer@postgres:5432/analyzer
+      DATABASE_URL: postgresql://analyzer:analyzer@postgres:5432/analyzer_full
+      DATABASE_ADMIN_URL: postgresql://analyzer:analyzer@postgres:5432/postgres
       PORT: "8765"
       LOG_DATA_DIR: /app/log_data
       OLLAMA_HOST: http://host.docker.internal:11434

@@ -25,6 +25,8 @@ class LogEvent:
     reason: str | None
     error_code: str | None
     raw: str
+    generation: int = 0
+    record_no: int = 0
 
 
 @dataclass

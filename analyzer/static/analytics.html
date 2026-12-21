@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Аналитика лицензий · Model Studio</title>
+  <link rel="stylesheet" href="/static/analytics.css">
+  <script src="/static/analytics.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/" aria-label="Model Studio, сводка"><span class="brand-mark">M</span><span>Model Studio<small>Серверы лицензий</small></span></a>
+    <nav aria-label="Разделы">
+      <a href="/">Сводка обращений</a>
+      <a href="/analytics" aria-current="page">Аналитика данных</a>
+    </nav>
+    <div class="sidebar-foot"><span class="status-dot"></span><span>Время отчёта — МСК</span></div>
+  </aside>
+  <main>
+    <header class="page-head">
+      <div>
+        <p class="eyebrow">Серверы лицензий</p>
+        <h1>Аналитика данных</h1>
+        <p class="subtitle">Спрос, отказы, возвраты и управление пулами по опубликованным журналам FLEXlm.</p>
+      </div>
+      <div class="head-actions">
+        <a class="button secondary" id="export" href="/api/export.csv">↓ События CSV</a>
+        <a class="button secondary" id="export-summary" href="/api/export/summary.csv">↓ Сводка CSV</a>
+      </div>
+    </header>
+    <div id="source" class="source" role="status">Загрузка сведений о журналах…</div>
+    <form id="filters" class="filters" aria-label="Фильтры аналитики">
+      <div class="filters-top">
+        <h2>Период и фильтры</h2>
+        <div class="periods" aria-label="Стандартный период">
+          <button type="button" data-period="all">Весь период</button>
+          <button type="button" data-period="quarter">Последний квартал</button>
+          <button type="button" data-period="month" class="active" aria-pressed="true">Последний месяц</button>
+        </div>
+      </div>
+      <div class="fields">
+        <label>С, МСК<input id="from" type="date"></label>
+        <label>По, МСК<input id="to" type="date"></label>
+        <label>Сервер<select id="server"><option value="">Все серверы</option></select></label>
+        <label>Фича<select id="feature"><option value="">Все фичи</option></select></label>
+        <label>Пользователь или компьютер<input id="user" type="search" placeholder="Имя или хост" autocomplete="off"></label>
+        <label>Класс отказа
+          <select id="denial-class">
+            <option value="">Все классы</option>
+            <option value="capacity">Исчерпание лицензий</option>
+            <option value="access">Доступ INCLUDE/EXCLUDE</option>
+            <option value="reserved">Резервирование</option>
+            <option value="unavailable">Недоступность сервера</option>
+            <option value="version">Версия или фича</option>
+            <option value="expired">Срок действия</option>
+            <option value="clock">Время или конфигурация</option>
+            <option value="other">Прочие</option>
+            <option value="unknown">Неизвестные</option>
+          </select>
+        </label>
+      </div>
+      <div class="filters-actions">
+        <button class="button primary" type="submit">Применить фильтры</button>
+        <button class="button plain" type="button" id="reset">Сбросить</button>
+        <span id="active-period" class="quiet" aria-live="polite"></span>
+      </div>
+    </form>
+    <nav class="tabs" aria-label="Разделы отчёта">
+      <button type="button" data-tab="overview" class="active">Обзор</button>
+      <button type="button" data-tab="denials">Отказы и причины</button>
+      <button type="button" data-tab="lifecycle">Возвраты и удержание</button>
+      <button type="button" data-tab="pools">Управление лицензиями</button>
+      <button type="button" data-tab="llm">Глубокий анализ LLM</button>
+    </nav>
+    <div id="notice" class="notice" role="alert" hidden></div>
+    <div id="status-line" class="source" aria-live="polite"></div>
+    <div id="dashboard">
+      <section id="tab-overview" class="tab-panel">
+        <section id="metrics" class="metrics" aria-label="Ключевые показатели"></section>
+        <section class="panel">
+          <div class="panel-head"><div><h2>Сравнение с предыдущим периодом</h2><p id="compare-caption" class="quiet"></p></div></div>
+          <div id="comparison"></div>
+        </section>
+        <section class="panel trend-panel">
+          <div class="panel-head">
+            <div><h2>Динамика обращений</h2><p id="trend-caption" class="quiet">Выдачи, отказы, возвраты и доля отказов</p></div>
+            <div class="legend"><span><i class="swatch green"></i>Выдачи</span><span><i class="swatch red"></i>Отказы</span><span><i class="swatch gold"></i>Очередь</span></div>
+          </div>
+          <div id="trend" class="trend"></div>
+        </section>
+        <div class="two-col">
+          <section class="panel heat-panel">
+            <div class="panel-head"><div><h2>Активность по часам</h2><p class="quiet">Дни недели и часы по МСК</p></div>
+              <select id="heat-metric"><option value="attempts">Обращения</option><option value="checkouts">Выдачи</option><option value="denials">Отказы</option></select>
+            </div>
+            <div id="heatmap"></div>
+          </section>
+          <section class="panel heat-panel">
+            <div class="panel-head"><div><h2>Отказы по часам</h2><p class="quiet">Количество и доля отказов</p></div></div>
+            <div id="heatmap-denials"></div>
+          </section>
+        </div>
+        <div class="two-col">
+          <section class="panel"><div class="panel-head"><div><h2>Серверы</h2><p class="quiet">До 20 строк рейтинга; полный список — в таблице ниже</p></div></div><div id="servers-table" class="table-scroll"></div></section>
+          <section class="panel"><div class="panel-head"><div><h2>Фичи лицензий</h2><p class="quiet">До 15 по количеству обращений</p></div></div><div id="features-table" class="table-scroll"></div></section>
+        </div>
+        <div class="two-col">
+          <section class="panel"><div class="panel-head"><div><h2>Активные пользователи</h2><p class="quiet">До 15 по количеству обращений</p></div></div><div id="users-table" class="table-scroll"></div></section>
+          <section class="panel"><div class="panel-head"><div><h2>Длительность сеансов</h2><p class="quiet">Закрытые сеансы выбранного периода</p></div></div><div id="session-summary" class="session-summary"></div><div id="duration" class="bars"></div></section>
+        </div>
+      </section>
+      <section id="tab-denials" class="tab-panel" hidden>
+        <section class="panel"><div class="panel-head"><div><h2>Классы отказов</h2><p id="denial-filter-note" class="quiet"></p></div></div><div id="denial-classes" class="bars"></div></section>
+        <div class="two-col">
+          <section class="panel"><div class="panel-head"><div><h2>Коды FLEXlm</h2><p class="quiet">Исходный код и русская расшифровка</p></div></div><div id="denial-codes" class="bars"></div></section>
+          <section class="panel"><div class="panel-head"><div><h2>Повторные запросы</h2><p class="quiet">События, инциденты и затронутые пользователи</p></div></div><div id="incidents"></div></section>
+        </div>
+        <section class="panel"><div class="panel-head"><div><h2>UNSUPPORTED</h2><p class="quiet">Отдельно от DENIED, с причинами</p></div></div><div id="unsupported" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Сервер × фича</h2><p class="quiet">Количество и доля отказов</p></div></div><div id="denial-matrix" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Корреляции</h2><p class="quiet">Наблюдения с окном анализа; причинные выводы — гипотезы</p></div></div><div id="correlations"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Записи журнала</h2><p class="quiet">Детализация с исходной позицией</p></div></div><div id="denial-events" class="table-scroll"></div></section>
+      </section>
+      <section id="tab-lifecycle" class="tab-panel" hidden>
+        <section id="life-metrics" class="metrics"></section>
+        <section class="panel"><div class="panel-head"><div><h2>Качество журналирования по серверам</h2><p class="quiet">OUT/IN, покрытие и допустимость выводов о длительности</p></div></div><div id="life-servers" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Длительные и незакрытые удержания</h2><p class="quiet">Неполное наблюдение помечено отдельно</p></div></div><div id="holders" class="table-scroll"></div></section>
+      </section>
+      <section id="tab-pools" class="tab-panel" hidden>
+        <section class="panel"><div class="panel-head"><div><h2>Пулы сервер × фича</h2><p class="quiet">Занятость общего пула сохраняется при персональном фильтре</p></div></div><div id="pools-table" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Сценарии</h2><p class="quiet">Гипотезы отделены от подтверждённых проблем</p></div></div><div id="scenarios"></div></section>
+      </section>
+      <section id="tab-llm" class="tab-panel" hidden>
+        <section class="panel">
+          <div class="panel-head">
+            <div><h2>Глубокий анализ LLM</h2><p id="llm-status" class="quiet">Сводка и SQL-отчёт доступны без модели.</p></div>
+            <div class="head-actions">
+              <button class="button primary" type="button" id="llm-run">Глубокий анализ LLM</button>
+              <button class="button secondary" type="button" id="llm-cancel">Отменить</button>
+              <a class="button secondary" id="llm-download" href="#">Скачать Markdown</a>
+            </div>
+          </div>
+          <div id="llm-report"></div>
+        </section>
+      </section>
+    </div>
+    <footer>Model Studio · CSoft Log Analyzer</footer>
+  </main>
+</body>
+</html>

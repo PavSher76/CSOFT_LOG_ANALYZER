@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 
 from analyzer import __version__
@@ -30,7 +31,18 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command")
 
-    commands.add_parser("ingest", help="Перечитать ./log_data и обновить сводку")
+    ingest_cmd = commands.add_parser("ingest", help="Перечитать ./log_data и обновить сводку")
+    ingest_cmd.add_argument(
+        "--reparse",
+        action="store_true",
+        help="Повторно разобрать журналы, даже если отпечаток файла не изменился",
+    )
+    commands.add_parser("rebuild-sessions", help="Пересобрать сеансы из сохранённых событий PostgreSQL")
+    commands.add_parser("build-aggregates", help="Пересобрать дневные агрегаты отчётной аналитики")
+    indexes_cmd = commands.add_parser("indexes", help="Создать и проверить индексы отчётности PostgreSQL")
+    indexes_cmd.add_argument("--status", action="store_true", help="Только показать состояние индексов")
+    indexes_cmd.add_argument("--no-analyze", action="store_true", help="Пропустить обновление статистики планировщика")
+    commands.add_parser("redecode", help="Перечитать журналы и поправить ошибочно декодированные поля событий")
 
     report = commands.add_parser("report", help="Текстовый отчёт по обращениям")
     _filter_args(report)
@@ -41,11 +53,40 @@ def main(argv: list[str] | None = None) -> None:
     serve = commands.add_parser("serve", help="Открыть отчёт в браузере")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=None, help="Порт отчёта. По умолчанию PORT из .env")
+    serve.add_argument(
+        "--ingest",
+        action="store_true",
+        help="После старта запустить импорт журналов отдельным процессом",
+    )
+    serve.add_argument(
+        "--no-ingest",
+        action="store_true",
+        help="Не запускать импорт при старте. Отчёт открывается по уже сохранённой базе",
+    )
 
     args = parser.parse_args(argv)
     command = args.command or "serve"
     if command == "ingest":
+        if args.reparse:
+            os.environ["ANALYZER_REPARSE"] = "1"
         _print_ingest(asyncio.run(ingest()))
+    elif command == "rebuild-sessions":
+        from analyzer.service import rebuild_all_sessions
+
+        print(rebuild_all_sessions())
+    elif command == "build-aggregates":
+        from analyzer.aggregates import ensure_aggregates
+
+        print(ensure_aggregates(force=True))
+    elif command == "indexes":
+        from analyzer.indexes import build_indexes
+
+        for item in build_indexes(status_only=args.status, analyze=not args.no_analyze):
+            print(f"{item['name']}: {item['state']} ({item['bytes']:,} байт)")
+    elif command == "redecode":
+        from analyzer.service import redecode_from_logs
+
+        print(redecode_from_logs())
     elif command == "report":
         _print_report(args)
     elif command == "advise":
@@ -168,9 +209,19 @@ def _serve(args: argparse.Namespace) -> None:
 
     from analyzer.web import app
 
-    port = args.port if args.port is not None else server_port()
-    print(f"Отчёт: http://{args.host}:{port}")
-    uvicorn.run(app, host=args.host, port=port, log_level="info")
+    host = getattr(args, "host", "127.0.0.1")
+    want_ingest = bool(getattr(args, "ingest", False)) and not bool(getattr(args, "no_ingest", False))
+    if want_ingest:
+        os.environ["ANALYZER_INGEST"] = "1"
+    else:
+        os.environ["ANALYZER_INGEST"] = "0"
+    port = args.port if getattr(args, "port", None) is not None else server_port()
+    print(f"Отчёт: http://{host}:{port}")
+    if os.environ["ANALYZER_INGEST"] == "1":
+        print("Импорт журналов пойдёт отдельным процессом. Страница отчёта доступна сразу.")
+    else:
+        print("Импорт при старте выключен. Чтобы перечитать журналы: python -m analyzer ingest")
+    uvicorn.run(app, host=host, port=port, log_level="info")
 
 
 if __name__ == "__main__":

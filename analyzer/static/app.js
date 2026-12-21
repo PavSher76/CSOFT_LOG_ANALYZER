@@ -18,6 +18,9 @@ const state = {
   rangeTouched: false,
   titles: {},
   adviceToken: 0,
+  refreshToken: 0,
+  refreshAbort: null,
+  adviceAbort: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -105,8 +108,8 @@ function titleOf(serverId) {
   return state.titles[serverId] || serverId;
 }
 
-async function getJson(url) {
-  const response = await fetch(url);
+async function getJson(url, signal) {
+  const response = await fetch(url, signal ? { signal } : undefined);
   if (!response.ok) throw new Error(`Ошибка ${response.status}`);
   return response.json();
 }
@@ -410,29 +413,41 @@ function renderSessions(payload) {
 }
 
 async function refresh() {
+  const token = ++state.refreshToken;
+  if (state.refreshAbort) state.refreshAbort.abort();
+  if (state.adviceAbort) state.adviceAbort.abort();
+  state.refreshAbort = new AbortController();
+  const signal = state.refreshAbort.signal;
   const params = queryParams();
   $("export").href = `/api/export.csv?${params.toString()}`;
   const query = params.toString();
   const suffix = query ? `?${query}` : "";
-  const [report, time, conc, people, refused, sessions, seats] = await Promise.all([
-    getJson(`/api/summary${suffix}`),
-    getJson(`/api/timeline${suffix}`),
-    getJson(`/api/concurrency${suffix}`),
-    getJson(`/api/users${suffix}`),
-    getJson(`/api/denials${suffix}`),
-    getJson(`/api/sessions${suffix}`),
-    getJson(`/api/capacity${suffix}`),
-  ]);
-  renderKpis(report);
-  renderRequests(time);
-  renderConcurrency(conc);
-  renderUsers(people);
-  renderDenials(refused);
-  renderSessions(sessions);
-  renderCapacity(seats);
-  state.adviceToken += 1;
-  $("advice").hidden = true;
-  $("advice").innerHTML = "";
+  try {
+    const [report, time, conc, people, refused, sessions, seats] = await Promise.all([
+      getJson(`/api/summary${suffix}`, signal),
+      getJson(`/api/timeline${suffix}`, signal),
+      getJson(`/api/concurrency${suffix}`, signal),
+      getJson(`/api/users${suffix}`, signal),
+      getJson(`/api/denials${suffix}`, signal),
+      getJson(`/api/sessions${suffix}`, signal),
+      getJson(`/api/capacity${suffix}`, signal),
+    ]);
+    if (token !== state.refreshToken) return;
+    renderKpis(report);
+    renderRequests(time);
+    renderConcurrency(conc);
+    renderUsers(people);
+    renderDenials(refused);
+    renderSessions(sessions);
+    renderCapacity(seats);
+    state.adviceToken += 1;
+    $("advice").hidden = true;
+    $("advice").innerHTML = "";
+    $("advise").disabled = false;
+  } catch (error) {
+    if (error.name === "AbortError" || token !== state.refreshToken) return;
+    throw error;
+  }
 }
 
 function renderCapacity(facts) {
@@ -442,7 +457,10 @@ function renderCapacity(facts) {
     host.innerHTML = `<p class="empty">В выбранном периоде нет обращений.</p>`;
     return;
   }
-  const lead = `Реальных отказов из-за нехватки: ${facts.real_denials}. По списку доступа: ${facts.access_denials}. Добавить лицензий: ${facts.add_total}.`;
+  const scope = facts.scope === "personal"
+    ? "Персональные отказы показаны отдельно; занятость и рекомендация о закупке — по общему пулу."
+    : "Показатели занятости и достаточности относятся к общему пулу сервера и фичи.";
+  const lead = `Реальных отказов из-за нехватки: ${facts.real_denials}. По списку доступа: ${facts.access_denials}. Добавить лицензий: ${facts.add_total}. ${scope}`;
   const rows = features.map((item) => [
     esc(item.server),
     esc(item.feature),
@@ -516,7 +534,11 @@ async function openUser(username) {
     esc(item.client_host),
     esc(item.reason_ru || item.reason || ""),
   ]);
+  const shown = payload.truncated
+    ? `<p class="quiet">Показаны первые ${rows.length} из ${payload.total} обращений.</p>`
+    : "";
   $("drawer-body").innerHTML = `<p class="quiet">Время обращений сведено к Москве. Рядом оставлено локальное время сервера, на котором зафиксировано событие.</p>`
+    + shown
     + table(["Время МСК", "Локальное", "Сервер", "Событие", "Фича", "Компьютер", "Комментарий"], rows);
   $("drawer").hidden = false;
 }
@@ -600,16 +622,18 @@ document.addEventListener("keydown", (event) => {
 $("advise").addEventListener("click", async () => {
   const button = $("advise");
   const token = ++state.adviceToken;
+  if (state.adviceAbort) state.adviceAbort.abort();
+  state.adviceAbort = new AbortController();
   button.disabled = true;
   $("advice").hidden = false;
   $("advice").innerHTML = `<p class="quiet">Модель читает сводку отказов, пик занятости и возвраты лицензий…</p>`;
   try {
-    const payload = await getJson(`/api/advice?${queryParams().toString()}`);
+    const payload = await getJson(`/api/advice?${queryParams().toString()}`, state.adviceAbort.signal);
     if (token !== state.adviceToken) return;
     if (payload.facts) renderCapacity(payload.facts);
     renderAdvice(payload);
   } catch (error) {
-    if (token !== state.adviceToken) return;
+    if (error.name === "AbortError" || token !== state.adviceToken) return;
     $("advice").innerHTML = `<p class="banner">${esc(error.message || "Не удалось получить оценку.")}</p>`;
   } finally {
     if (token === state.adviceToken) button.disabled = false;
