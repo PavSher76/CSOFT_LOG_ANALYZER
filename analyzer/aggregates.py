@@ -89,6 +89,8 @@ AGGREGATE_STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_llm_reports_key ON llm_reports (cache_key, created_at)",
+    "ALTER TABLE llm_reports ADD COLUMN IF NOT EXISTS scope_key TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_llm_reports_scope ON llm_reports (scope_key, created_at)",
 ] + [item.statement() for item in AGGREGATE_INDEXES]
 
 

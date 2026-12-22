@@ -121,14 +121,15 @@
         </section>
       </section>
       <section id="tab-denials" class="tab-panel" hidden>
-        <section class="panel"><div class="panel-head"><div><h2>Классы отказов</h2><p id="denial-filter-note" class="quiet"></p></div></div><div id="denial-classes" class="bars"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Классы отказов</h2><p id="denial-filter-note" class="quiet"></p></div></div><div id="denial-classes" class="bars"></div><div id="denial-class-table" class="table-scroll"></div><p id="denial-class-note" class="quiet"></p><div id="denial-class-trend" class="table-scroll"></div></section>
         <div class="two-col">
           <section class="panel"><div class="panel-head"><div><h2>Коды FLEXlm</h2><p class="quiet">Исходный код и русская расшифровка</p></div></div><div id="denial-codes" class="bars"></div></section>
           <section class="panel"><div class="panel-head"><div><h2>Повторные запросы</h2><p class="quiet">События, инциденты и затронутые пользователи</p></div></div><div id="incidents"></div></section>
         </div>
-        <section class="panel"><div class="panel-head"><div><h2>UNSUPPORTED</h2><p class="quiet">Отдельно от DENIED, с причинами</p></div></div><div id="unsupported" class="table-scroll"></div></section>
-        <section class="panel"><div class="panel-head"><div><h2>Сервер × фича</h2><p class="quiet">Количество и доля отказов</p></div></div><div id="denial-matrix" class="table-scroll"></div></section>
-        <section class="panel"><div class="panel-head"><div><h2>Корреляции</h2><p class="quiet">Наблюдения с окном анализа; причинные выводы — гипотезы</p></div></div><div id="correlations"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>UNSUPPORTED</h2><p id="unsupported-note" class="quiet">Отдельно от DENIED, с причинами</p></div></div><div id="unsupported" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Очередь</h2><p id="queue-note" class="quiet">Состояние обращения, отдельно от отказов</p></div></div><div id="queue-metrics" class="metrics"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Сервер × фича</h2><p class="quiet">Отказы, классы, занятость в момент отказа, пользователи, пиковые интервалы и повторяемость</p></div></div><div id="denial-matrix" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Корреляции</h2><p class="quiet">Для каждой связи указаны окно анализа и число наблюдений. Причинный вывод остаётся гипотезой.</p></div></div><div id="correlations"></div></section>
         <section class="panel"><div class="panel-head"><div><h2>Записи журнала</h2><p id="events-caption" class="quiet">Детализация с исходной позицией</p></div></div><div id="denial-events" class="table-scroll"></div><div class="pager"><button type="button" class="button secondary" id="events-prev">Назад</button><span id="events-page" class="quiet"></span><button type="button" class="button secondary" id="events-next">Дальше</button></div></section>
       </section>
       <section id="tab-lifecycle" class="tab-panel" hidden>
@@ -138,19 +139,27 @@
         <section class="panel"><div class="panel-head"><div><h2>Длительные и незакрытые удержания</h2><p class="quiet">Неполное наблюдение помечено отдельно</p></div></div><div id="holders" class="table-scroll"></div></section>
       </section>
       <section id="tab-pools" class="tab-panel" hidden>
-        <section class="panel"><div class="panel-head"><div><h2>Пулы сервер × фича</h2><p class="quiet">Занятость общего пула сохраняется при персональном фильтре</p></div></div><div id="pools-table" class="table-scroll"></div></section>
-        <section class="panel"><div class="panel-head"><div><h2>Сценарии</h2><p class="quiet">Гипотезы отделены от подтверждённых проблем</p></div></div><div id="scenarios"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Пулы сервер × фича</h2><p class="quiet">Пик — наблюдаемая нижняя граница. Высокая занятость — не ниже 80% известной ёмкости, а если её нет, 80% пика.</p></div></div><div id="pools-table" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Профиль одновременного использования</h2><p class="quiet">Доля времени периода на уровнях занятости. Частота отказов по ёмкости — события класса capacity в сутки.</p></div></div><div id="pool-profile"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Одинаковые фичи на разных серверах</h2><p class="quiet">Сравнение за тот же период. Перераспределение подтверждается только при совместимости, праве на перенос и известной ёмкости.</p></div></div><div id="pool-compare" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Сценарии</h2><p class="quiet">Эффект считается воспроизводимо; абсолютное число лицензий показывается только при достаточных данных</p></div></div><div id="scenarios"></div></section>
       </section>
       <section id="tab-llm" class="tab-panel" hidden>
         <section class="panel">
           <div class="panel-head">
-            <div><h2>Глубокий анализ LLM</h2><p id="llm-status" class="quiet">Сводка и SQL-отчёт доступны без модели.</p></div>
+            <div>
+              <h2>Глубокий анализ LLM</h2>
+              <p id="llm-status" class="quiet">Сводка и SQL-отчёт доступны без модели.</p>
+              <p id="llm-meta" class="quiet"></p>
+            </div>
             <div class="head-actions">
               <button class="button primary" type="button" id="llm-run">Глубокий анализ LLM</button>
-              <button class="button secondary" type="button" id="llm-cancel">Отменить</button>
+              <button class="button secondary" type="button" id="llm-retry" hidden>Повторить</button>
+              <button class="button secondary" type="button" id="llm-cancel" hidden>Отменить</button>
               <a class="button secondary" id="llm-download" href="#">Скачать Markdown</a>
             </div>
           </div>
+          <div id="llm-stale" class="notice" hidden></div>
           <div id="llm-report"></div>
         </section>
       </section>

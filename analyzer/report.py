@@ -151,8 +151,8 @@ def apply_period(query: Query, *, default_period: str | None = None) -> tuple[Qu
     else:
         resolved = resolve_period(
             period="all" if span else "month",
-            from_=span.get("from"),
-            to=span.get("to"),
+            from_=None,
+            to=None,
             first_msk=span.get("from"),
             last_msk=span.get("to"),
             detail=query.detail,

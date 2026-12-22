@@ -10,9 +10,10 @@ import threading
 import uuid
 from datetime import datetime
 
+from analyzer.aggregates import ensure_aggregates
 from analyzer.analytics import analytics
 from analyzer.insights import denial_report, event_page, lifecycle_report, pools_report
-from analyzer.ollama_client import OllamaError, chat, host, parse_model_json, status
+from analyzer.ollama_client import OllamaCancelled, OllamaError, chat, host, parse_model_json, status
 from analyzer.periods import CALC_VERSION
 from analyzer.report import apply_period, cache_get, cache_put, current_version, query_key
 from analyzer.service import Query
@@ -125,40 +126,60 @@ def fact_pack(database, query: Query) -> dict:
     return pack
 
 
-def start_report(database, query: Query) -> dict:
+def start_report(database, query: Query, *, force: bool = False) -> dict:
     query, period = apply_period(query)
-    pack = fact_pack(database, query)
-    key = query_key(query, pack["data_version"], "llm") + ":" + pack["pack_id"]
-    stored = _load_stored(database, key)
-    if stored and stored.get("status") == "done":
-        stored["reused"] = True
-        return stored
+    ensure_aggregates(database)
+    data_version = current_version(database)
+    scope = _scope_key(query)
+    info = status()
+    with _LOCK:
+        running = _running_for_scope(scope)
+        if running and not force:
+            return _job_view(running)
+        if running and force:
+            running["cancel"] = True
+            if running.get("status") == "running":
+                running["status"] = "cancelled"
+                running["finished_at"] = _now()
+    if not force:
+        stored = _load_current_done(database, scope, data_version, query, period)
+        if stored:
+            stored["reused"] = True
+            return stored
     job_id = uuid.uuid4().hex
+    now = _now()
     job = {
         "id": job_id,
         "status": "running",
-        "cache_key": key,
+        "cache_key": None,
+        "scope_key": scope,
         "period": period,
-        "pack_id": pack["pack_id"],
-        "created_at": datetime.now(MSK).isoformat(timespec="seconds"),
-        "model": None,
+        "pack_id": None,
+        "created_at": now,
+        "started_at": now,
+        "finished_at": None,
+        "model": info.get("model"),
+        "data_version": data_version,
+        "calc_version": CALC_VERSION,
+        "prompt_version": PROMPT_VERSION,
         "error": None,
         "result": None,
         "cancel": False,
+        "force": force,
     }
     with _LOCK:
         _JOBS[job_id] = job
-    thread = threading.Thread(target=_run_job, args=(database, query, pack, job_id), daemon=True)
+    thread = threading.Thread(target=_run_job, args=(database, query, job_id), daemon=True)
     thread.start()
-    return {"id": job_id, "status": "running", "pack_id": pack["pack_id"], "period": period}
+    return _job_view(job)
 
 
-def job_status(job_id: str) -> dict | None:
+def job_status(job_id: str, database=None) -> dict | None:
     with _LOCK:
         job = _JOBS.get(job_id)
-        if not job:
-            return None
-        return {key: job[key] for key in ("id", "status", "period", "pack_id", "created_at", "model", "error", "result")}
+        if job:
+            return _job_view(job)
+    return _load_by_id(database, job_id)
 
 
 def cancel_job(job_id: str) -> dict:
@@ -166,25 +187,47 @@ def cancel_job(job_id: str) -> dict:
         job = _JOBS.get(job_id)
         if not job:
             return {"ok": False, "error": "Задача не найдена"}
+        if job.get("status") != "running":
+            return {"ok": True, "status": job.get("status"), "id": job_id}
         job["cancel"] = True
-        if job["status"] == "running":
-            job["status"] = "cancelled"
-        return {"ok": True, "status": job["status"]}
+        job["status"] = "cancelled"
+        job["finished_at"] = _now()
+        job["error"] = "Формирование отчёта отменено."
+        return {"ok": True, "status": "cancelled", "id": job_id}
 
 
 def latest_report(database, query: Query) -> dict:
     query, period = apply_period(query)
-    pack = fact_pack(database, query)
-    key = query_key(query, pack["data_version"], "llm") + ":" + pack["pack_id"]
-    stored = _load_stored(database, key)
+    ensure_aggregates(database)
+    data_version = current_version(database)
+    scope = _scope_key(query)
     info = status()
+    with _LOCK:
+        running = _running_for_scope(scope)
+        running_view = _job_view(running) if running else None
+    current = _load_current_done(database, scope, data_version, query, period)
+    previous = current or _load_latest_done(database, scope, query, period)
+    last_attempt = running_view or _load_latest_any(database, scope, query, period)
+    stored_version = (previous or {}).get("data_version") or ""
+    stale = bool(previous and stored_version and stored_version != data_version)
+    shown = running_view or last_attempt or previous or {}
     return {
         "period": period,
-        "pack_id": pack["pack_id"],
+        "pack_id": (previous or {}).get("pack_id") or shown.get("pack_id"),
         "llm": info,
-        "report": stored,
-        "stale": bool(stored and stored.get("pack_id") != pack["pack_id"]),
+        "report": previous,
+        "job": running_view,
+        "attempt": last_attempt,
+        "stale": stale,
         "facts_available": True,
+        "status": shown.get("status") or "idle",
+        "model": shown.get("model") or info.get("model"),
+        "created_at": shown.get("created_at") or (previous or {}).get("created_at"),
+        "finished_at": shown.get("finished_at") or (previous or {}).get("finished_at") or (previous or {}).get("created_at"),
+        "data_version": data_version,
+        "calc_version": CALC_VERSION,
+        "prompt_version": PROMPT_VERSION,
+        "sql_available": True,
     }
 
 
@@ -223,32 +266,49 @@ def render_markdown(report: dict, pack: dict | None = None) -> str:
     return "\n".join(lines)
 
 
-def _run_job(database, query: Query, pack: dict, job_id: str) -> None:
+def _run_job(database, query: Query, job_id: str) -> None:
     info = status()
-    with _LOCK:
-        job = _JOBS[job_id]
-        job["model"] = info.get("model")
-        if job.get("cancel"):
-            job["status"] = "cancelled"
-            return
-    if not info.get("ok"):
-        _finish(database, job_id, pack, None, info.get("error") or "Модель недоступна", info)
-        return
+    pack = {"pack_id": None, "period": None, "data_version": current_version(database)}
     try:
-        raw = chat(SYSTEM, json.dumps(_public_pack(pack), ensure_ascii=False), info["model"], timeout=300)
+        if _cancelled(job_id):
+            _finish_cancelled(job_id)
+            return
+        pack = fact_pack(database, query)
+        with _LOCK:
+            job = _JOBS[job_id]
+            job["pack_id"] = pack.get("pack_id")
+            job["period"] = pack.get("period")
+            job["data_version"] = pack.get("data_version")
+            job["cache_key"] = query_key(query, pack["data_version"], "llm") + ":" + pack["pack_id"]
+            job["model"] = info.get("model")
+        if _cancelled(job_id):
+            _finish_cancelled(job_id)
+            return
+        if not info.get("ok"):
+            _finish(database, job_id, pack, None, info.get("error") or "Модель недоступна", info)
+            return
+        raw = chat(
+            SYSTEM,
+            json.dumps(_public_pack(pack), ensure_ascii=False),
+            info["model"],
+            timeout=300,
+            cancel_check=lambda: _cancelled(job_id),
+        )
+        if _cancelled(job_id):
+            _finish_cancelled(job_id)
+            return
+        parsed = parse_model_json(raw)
+        if parsed is None:
+            _finish(database, job_id, pack, {"raw": raw[:4000]}, "Модель ответила не в формате JSON.", info)
+            return
+        checked = validate_report(parsed, pack)
+        _finish(database, job_id, pack, checked, None if checked.get("ok") else checked.get("error"), info)
+    except OllamaCancelled:
+        _finish_cancelled(job_id)
     except OllamaError as exc:
         _finish(database, job_id, pack, None, str(exc), info)
-        return
-    with _LOCK:
-        if _JOBS[job_id].get("cancel"):
-            _JOBS[job_id]["status"] = "cancelled"
-            return
-    parsed = parse_model_json(raw)
-    if parsed is None:
-        _finish(database, job_id, pack, {"raw": raw[:4000]}, "Модель ответила не в формате JSON.", info)
-        return
-    checked = validate_report(parsed, pack)
-    _finish(database, job_id, pack, checked, None if checked.get("ok") else checked.get("error"), info)
+    except Exception as exc:
+        _finish(database, job_id, pack, None, str(exc), info)
 
 
 def validate_report(data: dict, pack: dict) -> dict:
@@ -391,6 +451,10 @@ def _public_pack(pack: dict) -> dict:
 
 
 def _finish(database, job_id: str, pack: dict, result: dict | None, error: str | None, info: dict) -> None:
+    if _cancelled(job_id):
+        _finish_cancelled(job_id)
+        return
+    finished = _now()
     payload = {
         "id": job_id,
         "status": "error" if error else "done",
@@ -398,33 +462,72 @@ def _finish(database, job_id: str, pack: dict, result: dict | None, error: str |
         "result": result,
         "pack_id": pack.get("pack_id"),
         "model": info.get("model"),
-        "created_at": datetime.now(MSK).isoformat(timespec="seconds"),
+        "created_at": None,
+        "started_at": None,
+        "finished_at": finished,
         "period": pack.get("period"),
         "host": info.get("host") or host(),
+        "data_version": pack.get("data_version"),
+        "calc_version": CALC_VERSION,
+        "prompt_version": PROMPT_VERSION,
+        "scope_key": None,
+        "cache_key": None,
+        "filters": pack.get("filters"),
     }
     if result and isinstance(result, dict):
         result.setdefault("meta", {})
         result["meta"]["model"] = info.get("model")
-        result["meta"]["created_at"] = payload["created_at"]
+        result["meta"]["created_at"] = finished
+        result["meta"]["finished_at"] = finished
+        result["meta"]["data_version"] = pack.get("data_version")
+        result["meta"]["calc_version"] = CALC_VERSION
+        result["meta"]["prompt_version"] = PROMPT_VERSION
     with _LOCK:
         job = _JOBS.get(job_id) or {}
+        payload["created_at"] = job.get("created_at") or finished
+        payload["started_at"] = job.get("started_at") or payload["created_at"]
+        payload["scope_key"] = job.get("scope_key")
+        payload["cache_key"] = job.get("cache_key")
         job.update(payload)
         _JOBS[job_id] = job
-        key = job.get("cache_key")
-    if key:
-        _store(database, key, payload)
+        key = job.get("cache_key") or job_id
+        scope = job.get("scope_key")
+        payload["cache_key"] = key
+    _store(database, key, scope, payload)
 
 
-def _store(database, key: str, payload: dict) -> None:
+def _finish_cancelled(job_id: str) -> None:
+    with _LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            return
+        job["cancel"] = True
+        job["status"] = "cancelled"
+        job["finished_at"] = job.get("finished_at") or _now()
+        job["error"] = "Формирование отчёта отменено."
+
+
+def _store(database, key: str, scope: str | None, payload: dict) -> None:
     connection = connect(database)
     try:
         connection.execute(
             """
-            INSERT INTO llm_reports (report_id, cache_key, created_at, status, payload)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (report_id) DO UPDATE SET status = EXCLUDED.status, payload = EXCLUDED.payload
+            INSERT INTO llm_reports (report_id, cache_key, scope_key, created_at, status, payload)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (report_id) DO UPDATE SET
+                status = EXCLUDED.status,
+                payload = EXCLUDED.payload,
+                scope_key = EXCLUDED.scope_key,
+                cache_key = EXCLUDED.cache_key
             """,
-            (payload["id"], key, payload["created_at"], payload["status"], json.dumps(payload, ensure_ascii=False, default=str)),
+            (
+                payload["id"],
+                key,
+                scope,
+                payload.get("finished_at") or payload["created_at"],
+                payload["status"],
+                json.dumps(payload, ensure_ascii=False, default=str),
+            ),
         )
     finally:
         connection.close()
@@ -448,3 +551,109 @@ def _load_stored(database, key: str) -> dict | None:
         return None
     finally:
         connection.close()
+
+
+def _now() -> str:
+    return datetime.now(MSK).isoformat(timespec="seconds")
+
+
+def _scope_key(query: Query) -> str:
+    return query_key(query, "", "llm-scope")
+
+
+def _job_view(job: dict) -> dict:
+    keys = (
+        "id", "status", "period", "pack_id", "created_at", "started_at", "finished_at",
+        "model", "error", "result", "data_version", "calc_version", "prompt_version",
+        "reused", "force",
+    )
+    return {key: job.get(key) for key in keys}
+
+
+def _running_for_scope(scope: str) -> dict | None:
+    for job in _JOBS.values():
+        if job.get("scope_key") == scope and job.get("status") == "running":
+            return job
+    return None
+
+
+def _cancelled(job_id: str) -> bool:
+    with _LOCK:
+        job = _JOBS.get(job_id) or {}
+        return bool(job.get("cancel") or job.get("status") == "cancelled")
+
+
+def _load_by_id(database, job_id: str) -> dict | None:
+    connection = connect(database, readonly=True)
+    try:
+        row = connection.execute(
+            "SELECT payload FROM llm_reports WHERE report_id = %s",
+            (job_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return json.loads(row["payload"])
+    except Exception:
+        return None
+    finally:
+        connection.close()
+
+
+def _iter_scope_payloads(database, scope: str, query: Query, period: dict) -> list[dict]:
+    connection = connect(database, readonly=True)
+    try:
+        rows = connection.execute(
+            """
+            SELECT payload, scope_key FROM llm_reports
+            WHERE scope_key = %s OR scope_key IS NULL
+            ORDER BY created_at DESC
+            LIMIT 40
+            """,
+            (scope,),
+        ).fetchall()
+    except Exception:
+        return []
+    finally:
+        connection.close()
+    matched = []
+    for row in rows:
+        payload = json.loads(row["payload"])
+        if row.get("scope_key") == scope or _payload_matches(payload, query, period):
+            matched.append(payload)
+    return matched
+
+
+def _payload_matches(payload: dict, query: Query, period: dict) -> bool:
+    stored = payload.get("period") or ((payload.get("result") or {}).get("meta") or {}).get("period") or {}
+    if stored.get("from_day") and stored.get("from_day") != period.get("from_day"):
+        return False
+    if stored.get("to_day") and stored.get("to_day") != period.get("to_day"):
+        return False
+    if stored.get("period") and period.get("period") and stored.get("period") != period.get("period"):
+        return False
+    filters = ((payload.get("result") or {}).get("meta") or {}).get("filters") or payload.get("filters") or {}
+    if filters:
+        if (filters.get("feature") or None) != (query.feature or None):
+            return False
+        if (filters.get("denial_class") or None) != (query.denial_class or None):
+            return False
+    return bool(stored.get("from_day") or stored.get("period"))
+
+
+def _load_current_done(database, scope: str, data_version: str, query: Query, period: dict) -> dict | None:
+    for payload in _iter_scope_payloads(database, scope, query, period):
+        if payload.get("status") == "done" and (payload.get("data_version") or "") == data_version:
+            return payload
+    return None
+
+
+def _load_latest_done(database, scope: str, query: Query, period: dict) -> dict | None:
+    for payload in _iter_scope_payloads(database, scope, query, period):
+        if payload.get("status") == "done":
+            return payload
+    return None
+
+
+def _load_latest_any(database, scope: str, query: Query, period: dict) -> dict | None:
+    payloads = _iter_scope_payloads(database, scope, query, period)
+    return payloads[0] if payloads else None

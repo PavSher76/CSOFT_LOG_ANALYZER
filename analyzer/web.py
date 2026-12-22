@@ -384,8 +384,13 @@ def api_llm_report_start(
     exact: str | None = None,
     denial_class: str | None = None,
     period: str | None = None,
+    force: bool = False,
 ) -> dict:
-    return start_report(None, _report_query(from_, to, servers, feature, user, exact, denial_class, period, None))
+    return start_report(
+        None,
+        _report_query(from_, to, servers, feature, user, exact, denial_class, period, None),
+        force=force,
+    )
 
 
 @app.get("/api/llm/report")
@@ -404,7 +409,7 @@ def api_llm_report_latest(
 
 @app.get("/api/llm/report/{job_id}")
 def api_llm_report_job(job_id: str) -> dict:
-    payload = job_status(job_id)
+    payload = job_status(job_id, None)
     if payload is None:
         raise HTTPException(404, "Задача не найдена")
     return payload
@@ -417,9 +422,8 @@ def api_llm_report_cancel(job_id: str) -> dict:
 
 @app.get("/api/llm/report/{job_id}/markdown")
 def api_llm_report_markdown(job_id: str):
-    payload = job_status(job_id)
+    payload = job_status(job_id, None)
     if payload is None:
-        stored = None
         raise HTTPException(404, "Задача не найдена")
     from fastapi.responses import PlainTextResponse
 

@@ -487,6 +487,31 @@ def _session_metrics(connection, where: str, args: list, query: Query) -> dict:
     }
 
 
+def _mark_bucket(row: dict, kind: str, first_day: str, last_day: str) -> dict:
+    label = row.get(kind) or ""
+    complete = True
+    if kind == "month" and len(label) == 7:
+        complete = first_day <= f"{label}-01" and last_day >= _month_end(label)
+    elif kind == "quarter" and "-Q" in label:
+        year, quarter = label.split("-Q")
+        start_month = (int(quarter) - 1) * 3 + 1
+        start = f"{year}-{start_month:02d}-01"
+        end_month = start_month + 2
+        complete = first_day <= start and last_day >= _month_end(f"{year}-{end_month:02d}")
+    row["complete"] = complete
+    row["coverage"] = "полный" if complete else "неполный"
+    return row
+
+
+def _month_end(label: str) -> str:
+    year, month = (int(part) for part in label.split("-"))
+    if month == 12:
+        nxt = datetime(year + 1, 1, 1)
+    else:
+        nxt = datetime(year, month + 1, 1)
+    return (nxt - timedelta(days=1)).date().isoformat()
+
+
 def _comparison(connection, query: Query, period: dict, use_daily: bool) -> dict | None:
     previous = period.get("previous")
     if not previous or not previous.get("available"):
@@ -515,7 +540,16 @@ def _comparison(connection, query: Query, period: dict, use_daily: bool) -> dict
                 args,
             )
         ]
-        return {"available": True, "complete": True, "mode": "long_term", "months": months, "quarters": quarters}
+        first_day = (period.get("from_day") or "")[:10]
+        last_day = (period.get("to_day") or "")[:10]
+        return {
+            "available": True,
+            "complete": True,
+            "mode": "long_term",
+            "months": [_mark_bucket(row, "month", first_day, last_day) for row in months],
+            "quarters": [_mark_bucket(row, "quarter", first_day, last_day) for row in quarters],
+            "notes": ["Для всего периода показаны изменения по календарным месяцам и кварталам. Неполный первый или последний интервал помечен отдельно."],
+        }
     prev_query = Query(
         start=previous["from"],
         end=previous["to"],
@@ -543,13 +577,20 @@ def _comparison(connection, query: Query, period: dict, use_daily: bool) -> dict
     current_rate = (current.get("denials") or 0) / current["attempts"] if current.get("attempts") else 0
     prev_rate = (prev.get("denials") or 0) / prev["attempts"] if prev.get("attempts") else 0
     metrics["denial_rate"] = compare_values(current_rate, prev_rate)
+    notes = list(previous.get("notes") or [])
+    if previous.get("complete"):
+        notes.append(
+            f"Сопоставление с {previous.get('from_day')} — {previous.get('to_day')} "
+            f"({previous.get('days')} дн.)."
+        )
     return {
         "available": True,
         "complete": previous.get("complete"),
         "mode": "previous",
         "period": previous,
         "metrics": metrics,
-        "notes": previous.get("notes") or [],
+        "notes": notes,
+        "limitation": None if previous.get("complete") else (notes[0] if notes else "Предыдущий период покрыт журналами не полностью."),
     }
 
 

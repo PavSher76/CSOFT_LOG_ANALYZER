@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 
 from analyzer.timezones import MSK
 
-CALC_VERSION = "todo2-1"
+CALC_VERSION = "todo2-2"
 MONTH_DAYS = 30
 QUARTER_DAYS = 90
 PERIODS = ("month", "quarter", "all")
@@ -177,7 +177,11 @@ def _previous_window(period: str, start: date, end: date, first: date, last: dat
     complete = covered_start == prev_start and prev_end <= last
     notes = []
     if not complete:
-        notes.append("Предыдущий период покрыт журналами не полностью.")
+        notes.append(
+            "Предыдущий период покрыт журналами не полностью: "
+            f"доступно {inclusive_days(covered_start, prev_end)} из {length} дней, "
+            f"с {covered_start.isoformat()} по {prev_end.isoformat()}."
+        )
     return {
         "available": True,
         "complete": complete,

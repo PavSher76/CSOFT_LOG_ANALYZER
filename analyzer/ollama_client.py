@@ -15,6 +15,10 @@ class OllamaError(Exception):
     pass
 
 
+class OllamaCancelled(OllamaError):
+    pass
+
+
 def host() -> str:
     return os.environ.get("OLLAMA_HOST", DEFAULT_HOST).rstrip("/")
 
@@ -47,11 +51,12 @@ def status() -> dict:
     return {"ok": True, "host": host(), "model": model, "models": models, "error": None}
 
 
-def chat(system: str, user: str, model: str, timeout: float = 180) -> str:
+def chat(system: str, user: str, model: str, timeout: float = 180, cancel_check=None) -> str:
+    streaming = cancel_check is not None
     body = json.dumps(
         {
             "model": model,
-            "stream": False,
+            "stream": streaming,
             "format": "json",
             "think": False,
             "messages": [
@@ -69,12 +74,28 @@ def chat(system: str, user: str, model: str, timeout: float = 180) -> str:
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+            if not streaming:
+                payload = json.loads(response.read().decode("utf-8"))
+                message = (payload.get("message") or {}).get("content") or ""
+            else:
+                parts: list[str] = []
+                for raw_line in response:
+                    if cancel_check():
+                        raise OllamaCancelled("Формирование отчёта отменено.")
+                    line = raw_line.decode("utf-8").strip()
+                    if not line:
+                        continue
+                    payload = json.loads(line)
+                    parts.append(str((payload.get("message") or {}).get("content") or ""))
+                    if payload.get("done"):
+                        break
+                if cancel_check():
+                    raise OllamaCancelled("Формирование отчёта отменено.")
+                message = "".join(parts)
     except OllamaError:
         raise
     except Exception as exc:
         raise OllamaError(_explain(exc)) from exc
-    message = (payload.get("message") or {}).get("content") or ""
     if not str(message).strip():
         raise OllamaError("Ollama вернула пустой ответ.")
     return str(message)

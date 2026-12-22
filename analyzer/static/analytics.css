@@ -118,6 +118,11 @@ tr:last-child td { border-bottom: 0; }
 .session-summary > div { background: #f3f6f2; padding: 10px 12px; border-radius: 7px; }
 .session-summary strong { display: block; font-size: 20px; letter-spacing: -.02em; }
 .empty { padding: 28px 8px; color: var(--muted); text-align: center; font-size: 13px; }
+.llm-body { display: grid; gap: 10px; }
+.llm-body h3 { font-size: 14px; }
+.llm-body p { white-space: pre-wrap; }
+#llm-meta { margin-top: 6px; }
+#llm-stale { margin: 12px 0 0; }
 .pager { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
 footer { margin-top: 22px; color: var(--muted); font-size: 11px; text-align: center; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }

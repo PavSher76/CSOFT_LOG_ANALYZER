@@ -7,7 +7,7 @@ const weekdays = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 const state = {
   meta: null, report: null, denials: null, lifecycle: null, pools: null,
   request: null, serverNames: {}, exactUser: null, ready: false, period: "month",
-  tab: "overview", llmJob: null, userSort: { key: "attempts", dir: "desc" },
+  tab: "overview", llmJob: null, llmPoll: null, llmLatest: null, userSort: { key: "attempts", dir: "desc" },
   rankOffset: 0, eventOffset: 0, heatWeekday: null, heatHour: null,
 };
 
@@ -107,19 +107,48 @@ function renderComparison(report) {
     return empty(target, $("compare-caption").textContent);
   }
   if (comparison.mode === "long_term") {
-    $("compare-caption").textContent = "Долгосрочные изменения по месяцам.";
-    return ranking(target, (comparison.months || []).map((row) => ({ id: row.month, name: row.month, ...row })), "month");
+    $("compare-caption").textContent = (comparison.notes || ["Долгосрочные изменения по месяцам и кварталам."]).join(" ");
+    const months = el("div", "table-scroll");
+    const quarters = el("div", "table-scroll");
+    tableFrom(months, comparison.months || [], [
+      { label: "Месяц", value: (row) => row.month },
+      { label: "Покрытие", value: (row) => row.coverage || "—" },
+      { label: "Обращения", value: (row) => format(row.attempts) },
+      { label: "Выдачи", value: (row) => format(row.checkouts) },
+      { label: "Отказы", value: (row) => format(row.denials) },
+      { label: "Возвраты", value: (row) => format(row.checkins) },
+      { label: "Доля отказов", value: (row) => rate.format(row.denial_rate || 0) },
+    ]);
+    tableFrom(quarters, comparison.quarters || [], [
+      { label: "Квартал", value: (row) => row.quarter },
+      { label: "Покрытие", value: (row) => row.coverage || "—" },
+      { label: "Обращения", value: (row) => format(row.attempts) },
+      { label: "Выдачи", value: (row) => format(row.checkouts) },
+      { label: "Отказы", value: (row) => format(row.denials) },
+      { label: "Возвраты", value: (row) => format(row.checkins) },
+      { label: "Доля отказов", value: (row) => rate.format(row.denial_rate || 0) },
+    ]);
+    target.replaceChildren(el("h3", "", "По месяцам"), months, el("h3", "", "По кварталам"), quarters);
+    return;
   }
-  $("compare-caption").textContent = comparison.complete ? "Сопоставление с предыдущими днями той же длины." : (comparison.notes || []).join(" ");
-  const table = el("table");
-  const body = el("tbody");
-  for (const [key, row] of Object.entries(comparison.metrics || {})) {
-    const tr = el("tr");
-    tr.append(el("td", "", key), el("td", "", format(row.current)), el("td", "", format(row.previous)), el("td", "", row.ratio == null ? "—" : rate.format(row.ratio)));
-    body.append(tr);
+  const previous = comparison.period || {};
+  $("compare-caption").textContent = comparison.complete
+    ? ((comparison.notes || []).join(" ") || "Сопоставление с предыдущими днями той же длины.")
+    : (comparison.limitation || (comparison.notes || []).join(" ") || "Предыдущий период покрыт журналами не полностью.");
+  const labels = {
+    attempts: "Обращения", checkouts: "Выдачи", denials: "Отказы", checkins: "Возвраты",
+    issued: "Выдано лицензий", unsupported: "UNSUPPORTED", denial_rate: "Доля отказов",
+  };
+  const rows = Object.entries(comparison.metrics || {}).map(([key, row]) => ({ key, ...row }));
+  tableFrom(target, rows, [
+    { label: "Показатель", value: (row) => labels[row.key] || row.key },
+    { label: "Текущий период", value: (row) => row.key === "denial_rate" ? rate.format(row.current || 0) : format(row.current) },
+    { label: "Предыдущий " + (previous.from_day || "") + " — " + (previous.to_day || ""), value: (row) => row.key === "denial_rate" ? rate.format(row.previous || 0) : format(row.previous) },
+    { label: "Изменение", value: (row) => row.ratio == null ? "—" : rate.format(row.ratio) },
+  ]);
+  if (!comparison.complete) {
+    target.append(el("p", "quiet", comparison.limitation || "Предыдущий период покрыт журналами не полностью."));
   }
-  table.append(body);
-  target.replaceChildren(table);
 }
 function renderTrend(report) {
   const target = $("trend");
@@ -302,6 +331,24 @@ function renderDenials(report) {
   state.denials = report;
   $("denial-filter-note").textContent = report.filter_note || "";
   renderBars($("denial-classes"), report.classes || [], (row) => row.label + " · " + rate.format(row.share_of_denials || 0), "red");
+  tableFrom($("denial-class-table"), report.classes || [], [
+    { label: "Класс", value: (row) => row.label },
+    { label: "События", value: (row) => format(row.events) },
+    { label: "Доля отказов", value: (row) => rate.format(row.share_of_denials || 0) },
+    { label: "Доля обращений", value: (row) => rate.format(row.share_of_attempts || 0) },
+    { label: "Пользователи", value: (row) => format(row.users) },
+    { label: "Серверы", value: (row) => format(row.servers) },
+    { label: "Фичи", value: (row) => format(row.features) },
+    { label: "Изменение", value: (row) => row.change_note || "—" },
+  ]);
+  $("denial-class-note").textContent = (report.class_sum_matches ? "Сумма классов совпадает с DENIED: " : "Сумма классов расходится с DENIED: ")
+    + format(report.class_sum) + " из " + format(report.denials) + ". " + ((report.ambiguous && report.ambiguous.note) || "");
+  tableFrom($("denial-class-trend"), (report.classes || []).filter((row) => row.peak_day), [
+    { label: "Класс", value: (row) => row.label },
+    { label: "Пиковый день", value: (row) => dateLabel(row.peak_day) },
+    { label: "Отказы в пике", value: (row) => format(row.peak_events) },
+    { label: "Дней с отказами", value: (row) => format((row.trend || []).length) },
+  ]);
   renderBars($("denial-codes"), report.codes || [], (row) => (row.code ? row.code + " · " : "") + row.label, "red");
   const incidents = report.incidents || {};
   $("incidents").replaceChildren(
@@ -309,22 +356,38 @@ function renderDenials(report) {
     metric("Инциденты", format(incidents.incidents), "Окно " + format(incidents.window_minutes) + " мин"),
     metric("Пользователи", format(incidents.users), incidents.note || "")
   );
+  $("unsupported-note").textContent = report.unsupported_note || "Отдельно от DENIED, с причинами";
   tableFrom($("unsupported"), report.unsupported_reasons || [], [
     { label: "Фича", value: (row) => row.feature || "—" },
-    { label: "Причина", value: (row) => row.reason || "—" },
+    { label: "Код", value: (row) => row.code || "—" },
+    { label: "Причина", value: (row) => row.reason || row.label || "—" },
     { label: "События", value: (row) => format(row.events) },
     { label: "Пользователи", value: (row) => format(row.users) },
+    { label: "Связь", value: (row) => row.link || "—" },
   ]);
+  const queue = report.queue || {};
+  $("queue-note").textContent = queue.note || report.queue_note || "";
+  $("queue-metrics").replaceChildren(
+    metric("События очереди", format(queue.events), "QUEUED, не отказ"),
+    metric("Пользователи", format(queue.users), "Серверов: " + format(queue.servers) + " · фич: " + format(queue.features)),
+    metric("Выдача после очереди", format(queue.linked), "Без связи: " + format(queue.unlinked)),
+    metric("Интервал до выдачи", queue.median_seconds == null ? "—" : duration(queue.median_seconds), queue.linked ? "Медиана по прослеженным выдачам" : "Связь не прослеживается")
+  );
   tableFrom($("denial-matrix"), report.matrix || [], [
     { label: "Сервер", value: (row) => row.server_id },
     { label: "Фича", value: (row) => row.feature },
     { label: "Отказы", value: (row) => format(row.denials) },
     { label: "Доля", value: (row) => rate.format(row.denial_rate || 0) },
+    { label: "Классы", value: (row) => (row.classes || []).map((item) => item.label + " " + rate.format(item.share || 0)).join(", ") || "—" },
+    { label: "Занятость при отказе", value: (row) => row.occupancy_at_denial_median == null ? "—" : format(row.occupancy_at_denial_median) },
     { label: "Пользователи", value: (row) => format(row.denied_users) },
+    { label: "Пик", value: (row) => format(row.observed_peak) + (row.peak_hour == null ? "" : " · " + String(row.peak_hour).padStart(2, "0") + ":00") },
+    { label: "Пиковые интервалы", value: (row) => format(row.peak_interval_count) },
+    { label: "Повторяемость", value: (row) => format(row.recurrence_days) + " дн. · " + rate.format(row.recurrence_share || 0) },
   ]);
   const box = $("correlations");
   box.replaceChildren(...(report.correlations || []).map((row) => {
-    const item = el("p", "quiet", (row.hypothesis || "") + " Окно: " + row.window + ". Наблюдений: " + (row.observations == null ? "не считалось на полном объёме" : format(row.observations)) + " из " + format(row.base) + ". Это гипотеза.");
+    const item = el("p", "quiet", (row.hypothesis || "") + " Окно: " + row.window + ". Наблюдений: " + format(row.observations) + " из " + format(row.base) + " (" + rate.format(row.share || 0) + "). Это гипотеза.");
     return item;
   }));
 }
@@ -384,21 +447,115 @@ function renderPools(report) {
   tableFrom($("pools-table"), report.pools || [], [
     { label: "Сервер", value: (row) => row.server_id },
     { label: "Фича", value: (row) => row.feature },
+    { label: "Спрос", value: (row) => format(row.attempts) },
     { label: "Отказы ёмкости", value: (row) => format(row.capacity_denials) },
-    { label: "Доступ", value: (row) => format(row.access_denials) },
+    { label: "Повторы", value: (row) => format(row.retry_events) },
     { label: "Резерв", value: (row) => format(row.reserved_denials) },
+    { label: "Пик", value: (row) => format(row.observed_peak) },
+    { label: "Высокая занятость", value: (row) => rate.format(row.high_occupancy_share || 0) },
+    { label: "Отказы/день", value: (row) => format(row.capacity_denial_per_day) },
+    { label: "Долгие", value: (row) => format(row.long_holds) },
+    { label: "Освобождение", value: (row) => duration(row.median_release_seconds) },
+    { label: "Ёмкость", value: (row) => row.capacity_known ? String(row.confirmed_capacity) : "неизвестна" },
+    { label: "Статус", value: (row) => row.problem_status === "confirmed" ? "подтверждено" : "гипотеза" },
+    { label: "Оценка", value: (row) => row.assessment_ru },
+  ]);
+  const profile = (report.pools || []).filter((row) => (row.observed_peak || 0) > 0).slice(0, 12);
+  if (!profile.length) empty($("pool-profile"), "Нет наблюдаемой одновременной занятости.");
+  else {
+    $("pool-profile").replaceChildren(...profile.map((row) => {
+      const bands = (row.occupancy_profile || []).map((band) => band.label + " " + rate.format(band.share || 0)).join(" · ");
+      const when = row.capacity_denial_events
+        ? "Отказы ёмкости: " + format(row.capacity_denial_events) + ", " + format(row.capacity_denial_per_day) + " в день, "
+          + dateLabel(row.capacity_denial_first) + " — " + dateLabel(row.capacity_denial_last)
+          + (row.capacity_denial_peak_hour == null ? "" : ", чаще в " + String(row.capacity_denial_peak_hour).padStart(2, "0") + ":00")
+        : "Подтверждённых отказов по ёмкости нет.";
+      const basis = row.occupancy_basis === "capacity" ? "от известной ёмкости" : "от наблюдаемого пика";
+      return el("p", "", row.server_id + " " + row.feature + " · пик " + format(row.observed_peak)
+        + " · высокая занятость " + rate.format(row.high_occupancy_share || 0) + " " + basis
+        + ". Профиль: " + bands + ". " + when);
+    }));
+  }
+  const compareRows = [];
+  (report.same_feature_servers || []).forEach((group) => {
+    (group.servers || []).forEach((row) => compareRows.push({ feature: group.feature, ...row }));
+  });
+  tableFrom($("pool-compare"), compareRows, [
+    { label: "Фича", value: (row) => row.feature },
+    { label: "Сервер", value: (row) => row.server_id },
+    { label: "Спрос", value: (row) => format(row.attempts) },
+    { label: "Отказы ёмкости", value: (row) => format(row.capacity_denials) },
+    { label: "Пик", value: (row) => format(row.observed_peak) },
     { label: "Ёмкость", value: (row) => row.capacity_known ? String(row.confirmed_capacity) : "неизвестна" },
     { label: "Оценка", value: (row) => row.assessment_ru },
   ]);
-  $("scenarios").replaceChildren(...(report.scenarios || []).map((row) => el("p", "", (row.confirmed ? "Подтверждено: " : "Гипотеза: ") + row.server_id + " " + row.feature + " — " + row.effect)));
-  if (!(report.scenarios || []).length) empty($("scenarios"), "Сценарии появятся при отказах или известной ёмкости.");
+  const scenarios = report.scenarios || [];
+  if (!scenarios.length) return empty($("scenarios"), "Сценарии появятся при отказах, долгих удержаниях или сравнении серверов.");
+  $("scenarios").replaceChildren(...scenarios.map((row) => {
+    const licenses = row.licenses_absolute != null
+      ? "абсолютная оценка: " + format(row.licenses_absolute)
+      : (row.licenses_range ? "диапазон: " + (row.licenses_range.note || "без абсолютного числа") : "абсолютное число не подтверждено");
+    return el("p", "", (row.confirmed ? "Подтверждено: " : "Гипотеза: ") + (row.server_id || "") + " " + (row.feature || "") + " — " + (row.effect || "") + " Допущение: " + (row.assumption || "") + " Расчёт: " + licenses + ".");
+  }));
+}
+function llmTime(value) {
+  if (!value) return "—";
+  return String(value).replace("T", " ").replace("+03:00", " МСК");
+}
+function llmStatusLabel(status) {
+  return {
+    idle: "отчёт ещё не формировался",
+    running: "формируется",
+    done: "готов",
+    error: "ошибка генерации",
+    cancelled: "отменён",
+  }[status] || status || "нет данных";
+}
+function setLlmButtons(status, hasReport) {
+  const running = status === "running";
+  $("llm-run").hidden = running || hasReport;
+  $("llm-retry").hidden = running || !hasReport;
+  $("llm-cancel").hidden = !running;
+  $("llm-run").disabled = running;
+  $("llm-retry").disabled = running;
 }
 function renderLlm(payload) {
+  state.llmLatest = payload;
   const report = payload.report;
-  $("llm-status").textContent = payload.llm && payload.llm.ok
-    ? "Модель " + payload.llm.model + (payload.stale ? " · предыдущий отчёт устарел" : "")
-    : ((payload.llm && payload.llm.error) || "Модель недоступна. SQL-отчёт остаётся доступен.");
-  if (!report || !report.result) return empty($("llm-report"), "Нажмите «Глубокий анализ LLM», чтобы сформировать отчёт по текущему периоду.");
+  const job = payload.job || payload.attempt || {};
+  const status = (payload.job && payload.job.status) || payload.status || (report && report.status) || "idle";
+  const model = payload.model || (payload.llm && payload.llm.model) || job.model || "—";
+  const formed = payload.finished_at || payload.created_at || job.finished_at || job.created_at;
+  const version = payload.data_version || job.data_version || "—";
+  const modelNote = payload.llm && payload.llm.ok
+    ? "Модель доступна."
+    : ((payload.llm && payload.llm.error) || "Модель недоступна.") + " Сводка и SQL-отчёт доступны.";
+  $("llm-status").textContent = "Статус: " + llmStatusLabel(status) + ". " + modelNote;
+  $("llm-meta").textContent = [
+    "Модель: " + model,
+    "Время формирования: " + llmTime(formed),
+    "Версия данных: " + version,
+    payload.calc_version ? "Версия расчёта: " + payload.calc_version : "",
+  ].filter(Boolean).join(" · ");
+  $("llm-stale").hidden = !payload.stale;
+  $("llm-stale").textContent = payload.stale
+    ? "Показан ранее сформированный отчёт. Данные или фильтры изменились, его нужно сформировать заново."
+    : "";
+  const hasReport = Boolean(report && report.result);
+  setLlmButtons(status, hasReport || payload.stale);
+  if (status === "running") {
+    if (!hasReport) empty($("llm-report"), "Формируется отчёт модели по текущему периоду…");
+  } else if (status === "error" && !hasReport) {
+    empty($("llm-report"), (job.error || payload.error || "Не удалось сформировать отчёт.") + " SQL-показатели сохранены.");
+  } else if (status === "cancelled" && !hasReport) {
+    empty($("llm-report"), "Формирование отчёта отменено. Можно запустить повтор.");
+  } else if (!hasReport) {
+    empty($("llm-report"), "Нажмите «Глубокий анализ LLM», чтобы сформировать отчёт по текущему периоду.");
+  }
+  if (!hasReport) {
+    $("llm-download").href = "#";
+    return;
+  }
   const body = report.result.report || {};
   const wrap = el("div", "llm-body");
   const textOf = (value) => {
@@ -410,6 +567,7 @@ function renderLlm(payload) {
     wrap.append(el("h3", "", title), el("p", "", textOf(body[key])));
   });
   (body.recommendations || []).forEach((item) => wrap.append(el("p", "", "[" + (item.priority || "") + "] " + (item.action || ""))));
+  if (status === "running") wrap.prepend(el("p", "quiet", "Показан предыдущий отчёт, пока формируется новый."));
   $("llm-report").replaceChildren(wrap);
   if (report.id) $("llm-download").href = "/api/llm/report/" + report.id + "/markdown";
 }
@@ -474,10 +632,45 @@ async function loadAll() {
 async function pollLlm(id, signal) {
   for (let step = 0; step < 160; step++) {
     const payload = await requestJson("/api/llm/report/" + id, signal);
-    if (payload.status !== "running") return payload;
+    const latest = await requestJson("/api/llm/report?" + params().toString(), signal);
+    latest.job = payload.status === "running" ? payload : latest.job;
+    latest.status = payload.status;
+    latest.model = payload.model || latest.model;
+    latest.created_at = payload.created_at || latest.created_at;
+    latest.finished_at = payload.finished_at || latest.finished_at;
+    latest.data_version = payload.data_version || latest.data_version;
+    if (payload.status !== "running") {
+      if (payload.status === "done") latest.report = payload;
+      latest.attempt = payload;
+      renderLlm(latest);
+      return payload;
+    }
+    renderLlm(latest);
     await new Promise((resolve) => setTimeout(resolve, 2000));
   }
   throw new Error("Модель не успела ответить");
+}
+async function startLlm(force) {
+  const query = params();
+  if (force) query.set("force", "true");
+  state.llmPoll?.abort();
+  const controller = new AbortController();
+  state.llmPoll = controller;
+  $("llm-status").textContent = force ? "Повторно формируется отчёт модели…" : "Формируется отчёт модели…";
+  setLlmButtons("running", Boolean(state.llmLatest && state.llmLatest.report));
+  try {
+    const started = await requestJson("/api/llm/report?" + query.toString(), controller.signal, { method: "POST" });
+    state.llmJob = started.id;
+    if (started.status === "running") await pollLlm(started.id, controller.signal);
+    else {
+      const latest = await requestJson("/api/llm/report?" + params().toString(), controller.signal);
+      renderLlm(latest);
+    }
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    $("llm-status").textContent = error.message + " Сводка и SQL-отчёт доступны.";
+    setLlmButtons("error", Boolean(state.llmLatest && state.llmLatest.report));
+  }
 }
 async function init() {
   restore();
@@ -547,21 +740,14 @@ $("events-prev").addEventListener("click", () => { state.eventOffset = Math.max(
 $("events-next").addEventListener("click", () => { state.eventOffset += 50; loadEvents(); });
 $("user").addEventListener("input", () => { state.exactUser = null; });
 $("heat-metric").addEventListener("change", () => { if (state.report) renderHeatmap($("heatmap"), state.report.heatmap || [], $("heat-metric").value, false); });
-$("llm-run").addEventListener("click", async () => {
-  const query = params().toString();
-  $("llm-status").textContent = "Формируется отчёт модели…";
-  try {
-    const started = await requestJson("/api/llm/report?" + query, undefined, { method: "POST" });
-    state.llmJob = started.id;
-    const done = started.status === "running" ? await pollLlm(started.id) : started;
-    renderLlm({ llm: { ok: done.status === "done", model: done.model, error: done.error }, report: done, stale: false });
-  } catch (error) {
-    $("llm-status").textContent = error.message;
-  }
-});
+$("llm-run").addEventListener("click", () => startLlm(false));
+$("llm-retry").addEventListener("click", () => startLlm(true));
 $("llm-cancel").addEventListener("click", async () => {
   if (!state.llmJob) return;
+  state.llmPoll?.abort();
   await requestJson("/api/llm/report/" + state.llmJob + "/cancel", undefined, { method: "POST" });
-  $("llm-status").textContent = "Задача отменена.";
+  const latest = await requestJson("/api/llm/report?" + params().toString());
+  latest.status = "cancelled";
+  renderLlm(latest);
 });
 init();
