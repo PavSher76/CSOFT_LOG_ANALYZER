@@ -85,7 +85,7 @@ function params() {
 function persist() {
   const query = params();
   query.set("tab", state.tab);
-  history.replaceState(null, "", "/analytics?" + query.toString());
+  history.replaceState(null, "", "/?" + query.toString());
 }
 function restore() {
   const query = new URLSearchParams(location.search);

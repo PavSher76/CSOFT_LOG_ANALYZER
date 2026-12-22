@@ -61,7 +61,7 @@ async def _no_store(request, call_next):
 
 @app.get("/")
 def index() -> FileResponse:
-    return FileResponse(STATIC / "index.html")
+    return FileResponse(STATIC / "analytics.html")
 
 
 @app.get("/analytics")
