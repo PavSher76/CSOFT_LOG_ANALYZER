@@ -142,10 +142,26 @@
         <section class="panel"><div class="panel-head"><div><h2>Записи журнала</h2><p id="events-caption" class="quiet">Детализация с исходной позицией</p></div></div><div id="denial-events" class="table-scroll"></div><div class="pager"><button type="button" class="button secondary" id="events-prev">Назад</button><span id="events-page" class="quiet"></span><button type="button" class="button secondary" id="events-next">Дальше</button></div></section>
       </section>
       <section id="tab-lifecycle" class="tab-panel" hidden>
+        <section class="panel">
+          <div class="panel-head"><div><h2>Параметры удержания</h2><p class="quiet">Порог длительного сеанса и интервалы рабочего времени, МСК</p></div></div>
+          <div class="life-settings">
+            <label>Порог, ч<input id="long-hold-hours" type="number" min="0.25" max="72" step="0.25" value="8"></label>
+            <label>Начало работы<input id="work-start" type="number" min="0" max="23" step="1" value="9"></label>
+            <label>Конец работы<input id="work-end" type="number" min="1" max="24" step="1" value="18"></label>
+            <label>Начало ночи<input id="night-start" type="number" min="0" max="23" step="1" value="23"></label>
+            <button class="button secondary" type="button" id="life-apply">Применить</button>
+          </div>
+        </section>
         <section id="life-metrics" class="metrics"></section>
+        <section class="panel"><div class="panel-head"><div><h2>Когорта возврата</h2><p class="quiet" id="cohort-note"></p></div></div><div id="life-cohort" class="metrics"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Длительность закрытых сеансов</h2><p class="quiet" id="life-end-note"></p></div></div><div id="life-duration-metrics" class="metrics"></div><div id="life-duration" class="bars"></div></section>
         <section id="life-offhours" class="metrics"></section>
-        <section class="panel"><div class="panel-head"><div><h2>Качество журналирования по серверам</h2><p class="quiet">OUT/IN, покрытие и допустимость выводов о длительности</p></div></div><div id="life-servers" class="table-scroll"></div></section>
-        <section class="panel"><div class="panel-head"><div><h2>Длительные и незакрытые удержания</h2><p class="quiet">Неполное наблюдение помечено отдельно</p></div></div><div id="holders" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Качество журналирования по серверам</h2><p class="quiet" id="life-quality-note">OUT/IN, покрытие и допустимость выводов о длительности</p></div></div><div id="life-servers" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Рейтинг удержаний по серверам</h2><p class="quiet">До 15 строк по долгим и незакрытым сеансам</p></div></div><div id="hold-servers" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Рейтинг удержаний по фичам</h2><p class="quiet">До 15 строк по долгим и незакрытым сеансам</p></div></div><div id="hold-features" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Рейтинг удержаний по пользователям</h2><p class="quiet">До 15 строк по долгим и незакрытым сеансам</p></div></div><div id="hold-users" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Длительные и незакрытые удержания</h2><p class="quiet">Неполное наблюдение помечено, если журнал не подтверждает активный сеанс</p></div></div><div id="holders" class="table-scroll"></div></section>
+        <section class="panel"><div class="panel-head"><div><h2>Инварианты сервер × фича</h2><p class="quiet" id="life-invariant-note"></p></div></div><div id="life-invariants" class="table-scroll"></div></section>
       </section>
       <section id="tab-pools" class="tab-panel" hidden>
         <section class="panel"><div class="panel-head"><div><h2>Пулы сервер × фича</h2><p class="quiet">Пик — наблюдаемая нижняя граница. Высокая занятость — не ниже 80% известной ёмкости, а если её нет, 80% пика.</p></div></div><div id="pools-table" class="table-scroll"></div></section>

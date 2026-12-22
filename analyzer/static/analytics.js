@@ -608,37 +608,102 @@ function renderEvents(payload) {
     { key: "source", label: "Источник", numeric: true, value: (row) => "стр. " + row.line_no + "/" + row.record_no, sort: (row) => (row.line_no || 0) * 1000 + (row.record_no || 0) },
   ]);
 }
+function lifecycleQuery() {
+  const query = params();
+  query.set("long_hold_hours", $("long-hold-hours").value || "8");
+  query.set("work_start", $("work-start").value || "9");
+  query.set("work_end", $("work-end").value || "18");
+  query.set("night_start", $("night-start").value || "23");
+  return query.toString();
+}
+function holdRankTable(target, rows, type) {
+  tableFrom(target, rows || [], [
+    { key: "name", label: "Название", value: (row) => type === "feature" ? featureTip(row.id || row.name) : (row.name || row.id), sort: (row) => row.name || row.id },
+    { key: "long", label: "Долгие", numeric: true, value: (row) => format(row.long_holds), sort: (row) => row.long_holds },
+    { key: "unclosed", label: "Незакрытые", numeric: true, value: (row) => format(row.unclosed), sort: (row) => row.unclosed },
+    { key: "sessions", label: "Сеансы", numeric: true, value: (row) => format(row.sessions), sort: (row) => row.sessions },
+  ]);
+}
 function renderLifecycle(report) {
   state.lifecycle = report;
+  const settings = report.settings || {};
+  if (settings.long_hold_hours != null) $("long-hold-hours").value = settings.long_hold_hours;
+  if (settings.work_start != null) $("work-start").value = settings.work_start;
+  if (settings.work_end != null) $("work-end").value = settings.work_end;
+  if (settings.night_start != null) $("night-start").value = settings.night_start;
   $("life-metrics").replaceChildren(
-    metric("OUT", format(report.events.checkouts), "События выдачи"),
-    metric("IN", format(report.events.checkins), "События возврата"),
+    metric("OUT", format(report.events.checkouts), "События выдачи за период"),
+    metric("IN", format(report.events.checkins), "События возврата за период"),
     metric("Закрытые сеансы", format(report.sessions.closed), "Связанные возвраты"),
-    metric("Прерванные", format(report.sessions.interrupted), "Перезапуск или обрыв журнала"),
-    metric("Открытые", format(report.sessions.open), "Незавершённое наблюдение"),
-    metric("Медиана", duration(report.sessions.median_seconds), "P95 " + duration(report.sessions.p95_seconds))
+    metric("Прерванные", format(report.sessions.interrupted), "Перезапуск: " + format(report.restarts)),
+    metric("Открытые", format(report.sessions.open), "Наблюдение продолжается"),
+    metric("Неподтверждённые", format(report.sessions.unconfirmed), "Журнал не подтверждает активный сеанс"),
+    metric("Бесхозные IN", format(report.orphan_checkins), "Возврат без выдачи"),
+    metric("Частичные возвраты", format(report.partial_returns), "Выдача разделена возвратом"),
+    metric("До начала периода", format(report.started_before_period), "Сеансы, начатые раньше окна"),
+    metric("Медиана", duration(report.sessions.median_seconds), "P90 " + duration(report.sessions.p90_seconds) + " · P95 " + duration(report.sessions.p95_seconds))
   );
+  const cohort = report.cohort || {};
+  $("cohort-note").textContent = report.cohort_note || "";
+  $("life-cohort").replaceChildren(
+    metric("Когорта выдач", format(cohort.started), "Сеансы, начатые в периоде"),
+    metric("Возвращены", format(cohort.returned), "Включая IN после границы периода"),
+    metric("IN после периода", format(cohort.returned_after_period), "Наблюдение продолжено за границей"),
+    metric("Незавершённое наблюдение", format(cohort.incomplete), "Нет подтверждённого IN"),
+    metric("Доля возврата", cohort.return_rate == null ? "—" : rate.format(cohort.return_rate), "Возвращены / когорта")
+  );
+  $("life-end-note").textContent = report.end_note || "";
+  $("life-duration-metrics").replaceChildren(
+    metric("Лицензие-часы", format(report.sessions.license_hours), "Обрезаны границами периода"),
+    metric("Доля долгих", report.sessions.long_hold_share == null ? "—" : rate.format(report.sessions.long_hold_share), "Порог " + format(settings.long_hold_hours) + " ч"),
+    metric("Пик занятости", format(report.sessions.peak_concurrent), report.sessions.peak_at ? "В " + report.sessions.peak_at : "Нижняя граница, не размер пула")
+  );
+  renderBars($("life-duration"), report.sessions.duration || [], (row) => row.label);
   tableFrom($("life-servers"), report.servers || [], [
     { key: "server", label: "Сервер", value: (row) => row.server_id, sort: (row) => row.server_id },
+    { key: "file", label: "Источник", value: (row) => row.source_file || "—", sort: (row) => row.source_file || "" },
     { key: "outs", label: "OUT", numeric: true, value: (row) => format(row.outs), sort: (row) => row.outs },
     { key: "inns", label: "IN", numeric: true, value: (row) => format(row.inns), sort: (row) => row.inns },
     { key: "ratio", label: "IN/OUT", numeric: true, value: (row) => row.in_out_ratio == null ? "—" : rate.format(row.in_out_ratio), sort: (row) => row.in_out_ratio },
+    { key: "interrupted", label: "Прерывания", numeric: true, value: (row) => format(row.interrupted), sort: (row) => row.interrupted },
+    { key: "coverage", label: "Покрытие", value: (row) => dateLabel(row.first_msk) + " — " + dateLabel(row.last_msk) + " · " + format(row.coverage_days) + " дн.", sort: (row) => row.coverage_days },
     { key: "quality", label: "Качество", value: (row) => row.quality, sort: (row) => row.quality },
     { key: "hold", label: "Выводы о длительности", value: (row) => row.hold_conclusions_allowed ? "допустимы" : "ограничены", sort: (row) => row.hold_conclusions_allowed ? 1 : 0 },
+    { key: "note", label: "Пояснение", value: (row) => row.note || "—", sort: (row) => row.note || "" },
   ]);
+  $("life-quality-note").textContent = report.quality_note || "OUT/IN, покрытие и допустимость выводов о длительности";
   const off = report.offhours || {};
   $("life-offhours").replaceChildren(
     metric("Выходные выдачи", format(off.weekend_checkouts), "Суббота и воскресенье, МСК"),
+    metric("Вечерние выдачи", format(off.evening_checkouts), format(off.work_end) + ":00–" + format(off.night_start) + ":00"),
+    metric("Ночные выдачи", format(off.night_checkouts), format(off.night_start) + ":00–" + format(off.work_start) + ":00"),
     metric("Вне рабочего времени", format(off.outside_work_checkouts), "Окно " + format(off.work_start) + ":00–" + format(off.work_end) + ":00"),
-    metric("Длительные удержания", format((report.sessions || {}).long_holds), "Порог " + format((report.settings || {}).long_hold_hours) + " ч"),
+    metric("Длительные удержания", format((report.sessions || {}).long_holds), "Порог " + format(settings.long_hold_hours) + " ч"),
     metric("P90", duration((report.sessions || {}).p90_seconds), "Закрытые сеансы периода")
   );
+  const ranks = report.hold_rankings || {};
+  holdRankTable($("hold-servers"), ranks.servers, "server");
+  holdRankTable($("hold-features"), ranks.features, "feature");
+  holdRankTable($("hold-users"), ranks.users, "user");
   tableFrom($("holders"), report.holders || [], [
     { key: "server", label: "Сервер", value: (row) => row.server_id, sort: (row) => row.server_id },
     { key: "feature", label: "Фича", value: (row) => featureTip(row.feature), sort: (row) => row.feature },
     { key: "user", label: "Пользователь", value: (row) => row.username || "—", sort: (row) => row.username || "" },
     { key: "status", label: "Статус", value: (row) => row.status + (row.incomplete_observation ? " · неполное наблюдение" : ""), sort: (row) => row.status + (row.incomplete_observation ? " · неполное наблюдение" : "") },
     { key: "duration", label: "Длительность", numeric: true, value: (row) => duration(row.duration_sec), sort: (row) => row.duration_sec },
+    { key: "end", label: "Окончание", value: (row) => row.end_rule || "—", sort: (row) => row.end_rule || "" },
+  ]);
+  const invariants = report.invariants || {};
+  $("life-invariant-note").textContent = (invariants.ok ? "Инварианты выполнены. " : "Есть расхождения. ") + (invariants.note || "");
+  tableFrom($("life-invariants"), report.invariant_pairs || [], [
+    { key: "server", label: "Сервер", value: (row) => row.server_id, sort: (row) => row.server_id },
+    { key: "feature", label: "Фича", value: (row) => featureTip(row.feature), sort: (row) => row.feature },
+    { key: "sessions", label: "Сеансы", numeric: true, value: (row) => format(row.sessions), sort: (row) => row.sessions },
+    { key: "closed", label: "Закрытые", numeric: true, value: (row) => format(row.closed), sort: (row) => row.closed },
+    { key: "open", label: "Открытые", numeric: true, value: (row) => format(row.open), sort: (row) => row.open },
+    { key: "interrupted", label: "Прерванные", numeric: true, value: (row) => format(row.interrupted), sort: (row) => row.interrupted },
+    { key: "hours", label: "Лицензие-часы", numeric: true, value: (row) => format(row.license_hours), sort: (row) => row.license_hours },
+    { key: "ok", label: "Инвариант", value: (row) => row.ok ? "выполнен" : "расхождение", sort: (row) => row.ok ? 1 : 0 },
   ]);
 }
 function renderPools(report) {
@@ -857,7 +922,7 @@ async function loadAll() {
     requestJson("/api/analytics?" + query, controller.signal).then(renderOverview).catch((error) => { if (error.name !== "AbortError") blockError($("metrics"), error); }),
     requestJson("/api/analytics/denials?" + query, controller.signal).then(renderDenials).catch((error) => { if (error.name !== "AbortError") blockError($("denial-classes"), error); }),
     loadEvents(controller.signal).catch((error) => { if (error.name !== "AbortError") blockError($("denial-events"), error); }),
-    requestJson("/api/analytics/lifecycle?" + query, controller.signal).then(renderLifecycle).catch((error) => { if (error.name !== "AbortError") blockError($("life-metrics"), error); }),
+    requestJson("/api/analytics/lifecycle?" + lifecycleQuery(), controller.signal).then(renderLifecycle).catch((error) => { if (error.name !== "AbortError") blockError($("life-metrics"), error); }),
     requestJson("/api/analytics/pools?" + query, controller.signal).then(renderPools).catch((error) => { if (error.name !== "AbortError") blockError($("pools-table"), error); }),
     requestJson("/api/llm/report?" + query, controller.signal).then(renderLlm).catch((error) => { if (error.name !== "AbortError") $("llm-status").textContent = error.message; }),
     loadRanking(controller.signal).catch((error) => { if (error.name !== "AbortError") blockError($("rank-full"), error); }),
@@ -969,6 +1034,9 @@ $("reset").addEventListener("click", () => {
   state.heatHour = null;
   state.eventOffset = 0;
   loadAll();
+});
+$("life-apply").addEventListener("click", () => {
+  requestJson("/api/analytics/lifecycle?" + lifecycleQuery()).then(renderLifecycle).catch((error) => blockError($("life-metrics"), error));
 });
 $("rank-kind").addEventListener("change", () => { state.rankOffset = 0; loadRanking(); });
 $("rank-sort").addEventListener("change", () => { state.rankDir = $("rank-sort").value === "name" ? "asc" : "desc"; state.rankOffset = 0; loadRanking(); });

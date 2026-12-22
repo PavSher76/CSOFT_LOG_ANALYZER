@@ -160,8 +160,19 @@ def api_analytics_lifecycle(
     denial_class: str | None = None,
     period: str | None = None,
     detail: str | None = None,
+    long_hold_hours: float | None = None,
+    work_start: int | None = None,
+    work_end: int | None = None,
+    night_start: int | None = None,
 ) -> dict:
-    return lifecycle_report(None, _report_query(from_, to, servers, feature, user, exact, denial_class, period, detail))
+    return lifecycle_report(
+        None,
+        _report_query(from_, to, servers, feature, user, exact, denial_class, period, detail),
+        long_hold_hours=long_hold_hours,
+        work_start=work_start,
+        work_end=work_end,
+        night_start=night_start,
+    )
 
 
 @app.get("/api/analytics/pools")

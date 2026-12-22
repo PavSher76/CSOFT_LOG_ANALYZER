@@ -45,14 +45,49 @@ def denial_report(database, query: Query) -> dict:
     return payload
 
 
-def lifecycle_report(database, query: Query) -> dict:
+def _lifecycle_settings(
+    long_hold_hours: float | None = None,
+    work_start: int | None = None,
+    work_end: int | None = None,
+    night_start: int | None = None,
+) -> dict:
+    hours = float(LONG_HOLD_HOURS if long_hold_hours is None else long_hold_hours)
+    start = int(WORK_START if work_start is None else work_start)
+    end = int(WORK_END if work_end is None else work_end)
+    night = int(23 if night_start is None else night_start)
+    hours = min(72.0, max(0.25, hours))
+    start = min(23, max(0, start))
+    end = min(24, max(start + 1, end))
+    night = min(23, max(end, night))
+    return {
+        "long_hold_hours": hours,
+        "work_start": start,
+        "work_end": end,
+        "night_start": night,
+    }
+
+
+def lifecycle_report(
+    database,
+    query: Query,
+    *,
+    long_hold_hours: float | None = None,
+    work_start: int | None = None,
+    work_end: int | None = None,
+    night_start: int | None = None,
+) -> dict:
     query, period = apply_period(query)
     ensure_aggregates(database)
-    key = query_key(query, current_version(database), "lifecycle")
+    settings = _lifecycle_settings(long_hold_hours, work_start, work_end, night_start)
+    stamp = (
+        f"{settings['long_hold_hours']}:{settings['work_start']}:"
+        f"{settings['work_end']}:{settings['night_start']}"
+    )
+    key = query_key(query, current_version(database), "lifecycle:" + stamp)
     hit = cache_get(key)
     if hit is not None:
         return hit
-    payload = run_heavy(_lifecycle_report, database, query, period)
+    payload = run_heavy(_lifecycle_report, database, query, period, settings)
     cache_put(key, payload)
     return payload
 
@@ -1064,12 +1099,83 @@ def _correlations(connection, query: Query, where: str, args: list, period: dict
     ]
 
 
-def _lifecycle_report(database, query: Query, period: dict) -> dict:
+def _cohort_where(query: Query) -> tuple[str, list]:
+    clauses = ["start_msk IS NOT NULL", "start_msk <> ''"]
+    args: list = []
+    if query.servers is not None:
+        if not query.servers:
+            clauses.append("0")
+        else:
+            marks = ",".join(["%s"] * len(query.servers))
+            clauses.append(f"server_id IN ({marks})")
+            args.extend(sorted(query.servers))
+    if query.feature:
+        clauses.append("feature = %s")
+        args.append(query.feature)
+    if query.exact:
+        clauses.append("username_fold = %s")
+        args.append(query.exact.casefold())
+    elif query.user:
+        clauses.append("strpos(username_fold || ' ' || COALESCE(client_host_fold, ''), %s) > 0")
+        args.append(query.user.casefold())
+    if query.start:
+        clauses.append("start_msk >= %s")
+        args.append(query.start)
+    if query.end:
+        clauses.append("start_msk <= %s")
+        args.append(query.end)
+    return " AND ".join(clauses), args
+
+
+def _quality_of(outs: int, inns: int) -> str:
+    ratio = inns / outs if outs else None
+    if outs and (ratio or 0) < 0.05:
+        return "poor"
+    if outs and (ratio or 0) < 0.5:
+        return "partial"
+    return "ok"
+
+
+def _hold_rank(connection, session_where: str, session_args: list, column: str, threshold: int) -> list[dict]:
+    label = "MIN(username)" if column == "username_fold" else column
+    rows = connection.execute(
+        f"""
+        SELECT {column} AS id, {label} AS name,
+               COUNT(*) FILTER (WHERE COALESCE(duration_sec, 0) >= %s) AS long_holds,
+               COUNT(*) FILTER (WHERE status <> 'closed') AS unclosed,
+               COUNT(*) AS sessions
+        FROM sessions
+        WHERE {session_where} AND {column} IS NOT NULL AND {column} <> ''
+        GROUP BY {column}
+        HAVING COUNT(*) FILTER (WHERE COALESCE(duration_sec, 0) >= %s) > 0
+            OR COUNT(*) FILTER (WHERE status <> 'closed') > 0
+        ORDER BY long_holds DESC, unclosed DESC, {column}
+        LIMIT 15
+        """,
+        [threshold, *session_args, threshold],
+    )
+    return [
+        {
+            "id": row["id"],
+            "name": row["name"] or row["id"],
+            "long_holds": int(row["long_holds"] or 0),
+            "unclosed": int(row["unclosed"] or 0),
+            "sessions": int(row["sessions"] or 0),
+        }
+        for row in rows
+    ]
+
+
+def _lifecycle_report(database, query: Query, period: dict, settings: dict) -> dict:
+    from analyzer.analytics import _session_metrics
+
     where, args = _event_where(query)
     session_where, session_args = _session_where(query)
+    cohort_where, cohort_args = _cohort_where(query)
+    hold_seconds = int(float(settings["long_hold_hours"]) * 3600)
     connection = connect(database, readonly=True)
     try:
-        connection.execute("SET statement_timeout = '120s'")
+        connection.execute("SET statement_timeout = '180s'")
         events = connection.execute(
             f"""
             SELECT COUNT(*) FILTER (WHERE kind = 'out') AS checkouts,
@@ -1080,6 +1186,68 @@ def _lifecycle_report(database, query: Query, period: dict) -> dict:
             """,
             args,
         ).fetchone()
+        measured = _session_metrics(connection, session_where, session_args, query)
+        source_rows = {
+            row["server_id"]: dict(row)
+            for row in connection.execute("SELECT server_id, source_file, first_msk, last_msk FROM servers")
+        }
+        daily_where_sql, daily_args = daily_where(query, table="event_daily")
+        quality_by_server = {}
+        servers = []
+        interrupted_by_server = {
+            row["server_id"]: int(row["interrupted"] or 0)
+            for row in connection.execute(
+                f"""
+                SELECT server_id, COUNT(*) FILTER (WHERE status = 'interrupted') AS interrupted
+                FROM sessions WHERE {session_where}
+                GROUP BY server_id
+                """,
+                session_args,
+            )
+        }
+        for row in connection.execute(
+            f"""
+            SELECT server_id,
+                   COALESCE(SUM(events) FILTER (WHERE kind = 'out'), 0) AS outs,
+                   COALESCE(SUM(events) FILTER (WHERE kind = 'in'), 0) AS inns,
+                   MIN(day)::text AS first_msk,
+                   MAX(day)::text AS last_msk,
+                   COUNT(DISTINCT day) AS days
+            FROM event_daily
+            WHERE {daily_where_sql} AND kind IN ('out', 'in')
+            GROUP BY server_id ORDER BY server_id
+            """,
+            daily_args,
+        ):
+            outs = int(row["outs"] or 0)
+            inns = int(row["inns"] or 0)
+            ratio = inns / outs if outs else None
+            quality = _quality_of(outs, inns)
+            source = source_rows.get(row["server_id"]) or {}
+            source_file = source.get("source_file") or ""
+            note = ""
+            if source_file == "csoft_flex.log" or (outs >= 1000 and inns <= 100 and (ratio or 0) < 0.05):
+                note = (
+                    f"{source_file or row['server_id']}: {outs} OUT и {inns} IN. "
+                    "Журнал жизненного цикла неполный, выводы о фактической длительности удержания ограничены."
+                )
+            item = {
+                "server_id": row["server_id"],
+                "source_file": source_file,
+                "outs": outs,
+                "inns": inns,
+                "in_out_ratio": ratio,
+                "interrupted": interrupted_by_server.get(row["server_id"], 0),
+                "first_msk": row["first_msk"],
+                "last_msk": row["last_msk"],
+                "coverage_days": int(row["days"] or 0),
+                "quality": quality,
+                "hold_conclusions_allowed": quality == "ok",
+                "note": note,
+            }
+            servers.append(item)
+            quality_by_server[row["server_id"]] = quality
+        poor_servers = [server_id for server_id, quality in quality_by_server.items() if quality != "ok"]
         sessions = connection.execute(
             f"""
             SELECT COUNT(*) AS total,
@@ -1093,82 +1261,176 @@ def _lifecycle_report(database, query: Query, period: dict) -> dict:
                    COUNT(*) FILTER (WHERE COALESCE(duration_sec, 0) >= %s) AS long_holds
             FROM sessions WHERE {session_where}
             """,
-            [query.end, int(LONG_HOLD_HOURS * 3600), *session_args],
+            [query.end or "9999", hold_seconds, *session_args],
         ).fetchone()
-        servers = []
-        daily_where_sql, daily_args = daily_where(query, table="event_daily")
-        for row in connection.execute(
+        unconfirmed = 0
+        if poor_servers:
+            marks = ",".join(["%s"] * len(poor_servers))
+            unconfirmed = int(connection.execute(
+                f"""
+                SELECT COUNT(*) FROM sessions
+                WHERE {session_where} AND status = 'open' AND server_id IN ({marks})
+                """,
+                [*session_args, *poor_servers],
+            ).fetchone()[0] or 0)
+        opened = int(sessions["opened"] or 0)
+        confirmed_open = max(0, opened - unconfirmed)
+        cohort = connection.execute(
             f"""
-            SELECT server_id,
-                   COALESCE(SUM(events) FILTER (WHERE kind = 'out'), 0) AS outs,
-                   COALESCE(SUM(events) FILTER (WHERE kind = 'in'), 0) AS inns,
-                   MIN(day)::text AS first_msk,
-                   MAX(day)::text AS last_msk
-            FROM event_daily
-            WHERE {daily_where_sql} AND kind IN ('out', 'in')
-            GROUP BY server_id ORDER BY server_id
+            SELECT COUNT(*) AS started,
+                   COUNT(*) FILTER (WHERE status = 'closed') AS returned,
+                   COUNT(*) FILTER (WHERE status = 'closed' AND end_msk > %s) AS returned_after_period,
+                   COUNT(*) FILTER (WHERE status <> 'closed') AS incomplete
+            FROM sessions WHERE {cohort_where}
             """,
-            daily_args,
-        ):
-            outs = int(row["outs"] or 0)
-            inns = int(row["inns"] or 0)
-            ratio = inns / outs if outs else None
-            quality = "poor" if outs and (ratio or 0) < 0.05 else "partial" if outs and (ratio or 0) < 0.5 else "ok"
-            servers.append({
-                "server_id": row["server_id"],
-                "outs": outs,
-                "inns": inns,
-                "in_out_ratio": ratio,
-                "first_msk": row["first_msk"],
-                "last_msk": row["last_msk"],
-                "quality": quality,
-                "hold_conclusions_allowed": quality == "ok",
-            })
+            [query.end or "9999", *cohort_args],
+        ).fetchone()
+        started_before = 0
+        if query.start:
+            started_before = int(connection.execute(
+                f"""
+                SELECT COUNT(*) FROM sessions
+                WHERE {session_where} AND start_msk IS NOT NULL AND start_msk <> '' AND start_msk < %s
+                """,
+                [*session_args, query.start],
+            ).fetchone()[0] or 0)
+        partial_returns = int(connection.execute(
+            f"""
+            SELECT COUNT(*) FROM (
+                SELECT server_id, COALESCE(feature, ''), COALESCE(username_fold, ''),
+                       COALESCE(client_host_fold, ''), start_msk
+                FROM sessions WHERE {cohort_where}
+                GROUP BY 1, 2, 3, 4, 5
+                HAVING COUNT(*) > 1
+            ) split
+            """,
+            cohort_args,
+        ).fetchone()[0] or 0)
+        restart_clauses = ["kind IN ('started', 'shutdown')"]
+        restart_args: list = []
+        if query.start:
+            restart_clauses.append("ts_msk >= %s")
+            restart_args.append(query.start)
+        if query.end:
+            restart_clauses.append("ts_msk <= %s")
+            restart_args.append(query.end)
+        if query.servers is not None:
+            if not query.servers:
+                restart_clauses.append("0")
+            else:
+                marks = ",".join(["%s"] * len(query.servers))
+                restart_clauses.append(f"server_id IN ({marks})")
+                restart_args.extend(sorted(query.servers))
+        restarts = int(connection.execute(
+            f"SELECT COUNT(*) FROM events WHERE {' AND '.join(restart_clauses)}",
+            restart_args,
+        ).fetchone()[0] or 0)
         holders = [
             dict(row)
             for row in connection.execute(
                 f"""
-                SELECT server_id, feature, username, status, duration_sec, count, start_msk, end_msk
+                SELECT server_id, feature, username, status, duration_sec, count, start_msk, end_msk,
+                       effective_end_msk
                 FROM sessions
                 WHERE {session_where}
+                  AND (status <> 'closed' OR COALESCE(duration_sec, 0) >= %s)
                 ORDER BY COALESCE(duration_sec, 0) DESC, start_msk DESC
                 LIMIT 30
                 """,
-                session_args,
+                [*session_args, hold_seconds],
             )
         ]
         for item in holders:
-            item["incomplete_observation"] = item["status"] != "closed"
-            item["long_hold"] = (item.get("duration_sec") or 0) >= LONG_HOLD_HOURS * 3600
+            quality = quality_by_server.get(item["server_id"], "partial")
+            item["incomplete_observation"] = item["status"] != "closed" and quality != "ok"
+            item["long_hold"] = (item.get("duration_sec") or 0) >= hold_seconds
+            item["end_rule"] = (
+                "end_msk подтверждённого IN"
+                if item["status"] == "closed"
+                else "effective_end_msk: перезапуск или конец наблюдения"
+            )
         offhours = connection.execute(
             f"""
             SELECT COUNT(*) FILTER (WHERE EXTRACT(ISODOW FROM LEFT(ts_msk, 19)::timestamp) >= 6) AS weekend,
+                   COUNT(*) FILTER (WHERE EXTRACT(HOUR FROM LEFT(ts_msk, 19)::timestamp) >= %s
+                                      AND EXTRACT(HOUR FROM LEFT(ts_msk, 19)::timestamp) < %s) AS evening,
+                   COUNT(*) FILTER (WHERE EXTRACT(HOUR FROM LEFT(ts_msk, 19)::timestamp) >= %s
+                                      OR EXTRACT(HOUR FROM LEFT(ts_msk, 19)::timestamp) < %s) AS night,
                    COUNT(*) FILTER (WHERE EXTRACT(HOUR FROM LEFT(ts_msk, 19)::timestamp) < %s
                                       OR EXTRACT(HOUR FROM LEFT(ts_msk, 19)::timestamp) >= %s) AS outside_work
             FROM events WHERE {where} AND kind = 'out' AND ts_msk IS NOT NULL
             """,
-            [WORK_START, WORK_END, *args],
+            [
+                settings["work_end"], settings["night_start"],
+                settings["night_start"], settings["work_start"],
+                settings["work_start"], settings["work_end"],
+                *args,
+            ],
         ).fetchone()
-        checkin_count = int(events["checkins"] or 0)
-        orphans = None
-        if checkin_count <= 50000:
-            orphans = connection.execute(
-                f"""
-                SELECT COUNT(*) FROM events e
-                WHERE {where} AND kind = 'in'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM sessions s
-                      WHERE s.server_id = e.server_id
-                        AND s.feature IS NOT DISTINCT FROM e.feature
-                        AND s.username_fold = e.username_fold
-                        AND s.end_msk = e.ts_msk
-                  )
-                """,
-                args,
-            ).fetchone()[0]
+        orphans = connection.execute(
+            f"""
+            SELECT COUNT(*) FROM events e
+            WHERE {where} AND kind = 'in'
+              AND NOT EXISTS (
+                  SELECT 1 FROM sessions s
+                  WHERE s.server_id = e.server_id
+                    AND s.feature IS NOT DISTINCT FROM e.feature
+                    AND s.username_fold = e.username_fold
+                    AND s.end_msk = e.ts_msk
+                    AND s.status = 'closed'
+              )
+            """,
+            args,
+        ).fetchone()[0]
+        pair_rows = []
+        invariants_ok = True
+        for row in connection.execute(
+            f"""
+            SELECT server_id, COALESCE(feature, '') AS feature,
+                   COUNT(*) AS sessions,
+                   COUNT(*) FILTER (WHERE status = 'closed') AS closed,
+                   COUNT(*) FILTER (WHERE status = 'open') AS opened,
+                   COUNT(*) FILTER (WHERE status = 'interrupted') AS interrupted,
+                   COALESCE(SUM(
+                     CASE WHEN NULLIF(start_msk, '') IS NOT NULL AND NULLIF(effective_end_msk, '') IS NOT NULL THEN
+                       GREATEST(0, EXTRACT(EPOCH FROM
+                         LEAST(NULLIF(effective_end_msk, '')::timestamptz, COALESCE(%s::timestamptz, NULLIF(effective_end_msk, '')::timestamptz))
+                         - GREATEST(NULLIF(start_msk, '')::timestamptz, COALESCE(%s::timestamptz, NULLIF(start_msk, '')::timestamptz))
+                       )) * count
+                     ELSE 0 END
+                   ), 0) / 3600.0 AS license_hours
+            FROM sessions WHERE {session_where}
+            GROUP BY 1, 2
+            ORDER BY 1, 2
+            """,
+            [query.end, query.start, *session_args],
+        ):
+            total = int(row["sessions"] or 0)
+            parts = int(row["closed"] or 0) + int(row["opened"] or 0) + int(row["interrupted"] or 0)
+            hours = float(row["license_hours"] or 0)
+            ok = parts == total and hours >= 0
+            invariants_ok = invariants_ok and ok
+            pair_rows.append({
+                "server_id": row["server_id"],
+                "feature": row["feature"],
+                "sessions": total,
+                "closed": int(row["closed"] or 0),
+                "open": int(row["opened"] or 0),
+                "interrupted": int(row["interrupted"] or 0),
+                "license_hours": round(hours, 2),
+                "status_sum_matches": parts == total,
+                "ok": ok,
+            })
+        peak = stream_concurrency(database, Query(
+            start=query.start, end=query.end, servers=query.servers, feature=query.feature,
+        ))
         checkouts = int(events["checkouts"] or 0)
         checkins = int(events["checkins"] or 0)
         closed = int(sessions["closed"] or 0)
+        cohort_started = int(cohort["started"] or 0)
+        cohort_returned = int(cohort["returned"] or 0)
+        long_holds = int(sessions["long_holds"] or 0)
+        closed_for_share = int(measured.get("closed") or 0)
         return {
             "period": period,
             "events": {
@@ -1180,23 +1442,73 @@ def _lifecycle_report(database, query: Query, period: dict) -> dict:
             "sessions": {
                 "total": int(sessions["total"] or 0),
                 "closed": closed,
-                "open": int(sessions["opened"] or 0),
+                "open": confirmed_open,
+                "unconfirmed": unconfirmed,
                 "interrupted": int(sessions["interrupted"] or 0),
                 "returned_after_period": int(sessions["returned_after_period"] or 0),
-                "median_seconds": sessions["median_seconds"],
-                "p90_seconds": sessions["p90_seconds"],
-                "p95_seconds": sessions["p95_seconds"],
-                "long_holds": int(sessions["long_holds"] or 0),
+                "median_seconds": measured.get("median_seconds", sessions["median_seconds"]),
+                "p90_seconds": measured.get("p90_seconds", sessions["p90_seconds"]),
+                "p95_seconds": measured.get("p95_seconds", sessions["p95_seconds"]),
+                "long_holds": long_holds,
+                "long_hold_share": (long_holds / int(sessions["total"])) if sessions["total"] else None,
+                "license_hours": measured.get("license_hours"),
+                "duration": measured.get("duration") or [],
+                "peak_concurrent": peak.get("peak") or 0,
+                "peak_at": peak.get("peak_at"),
+            },
+            "cohort": {
+                "started": cohort_started,
+                "returned": cohort_returned,
+                "returned_after_period": int(cohort["returned_after_period"] or 0),
+                "incomplete": int(cohort["incomplete"] or 0),
+                "return_rate": (cohort_returned / cohort_started) if cohort_started else None,
             },
             "return_rate_events": (checkins / checkouts) if checkouts else None,
-            "return_rate_sessions": (closed / checkouts) if checkouts else None,
-            "cohort_note": "Показатель возврата по событиям OUT/IN отделён от связывания сеансов. Возвраты после границы периода учитываются отдельно.",
+            "return_rate_sessions": (cohort_returned / cohort_started) if cohort_started else None,
+            "cohort_note": (
+                "OUT и IN считаются как события периода и отделены от связывания сеансов. "
+                "Показатель возврата строится по когорте выдач, начатых в периоде, включая IN после границы периода. "
+                "Незавершённое наблюдение учитывается отдельно."
+            ),
+            "started_before_period": started_before,
+            "partial_returns": partial_returns,
+            "restarts": restarts,
             "servers": servers,
             "holders": holders,
-            "offhours": {"weekend_checkouts": int(offhours["weekend"] or 0), "outside_work_checkouts": int(offhours["outside_work"] or 0),
-                         "work_start": WORK_START, "work_end": WORK_END},
-            "orphan_checkins_estimate": None if orphans is None else int(orphans or 0),
-            "settings": {"long_hold_hours": LONG_HOLD_HOURS, "work_start": WORK_START, "work_end": WORK_END},
+            "hold_rankings": {
+                "servers": _hold_rank(connection, session_where, session_args, "server_id", hold_seconds),
+                "features": _hold_rank(connection, session_where, session_args, "feature", hold_seconds),
+                "users": _hold_rank(connection, session_where, session_args, "username_fold", hold_seconds),
+            },
+            "offhours": {
+                "weekend_checkouts": int(offhours["weekend"] or 0),
+                "evening_checkouts": int(offhours["evening"] or 0),
+                "night_checkouts": int(offhours["night"] or 0),
+                "outside_work_checkouts": int(offhours["outside_work"] or 0),
+                "work_start": settings["work_start"],
+                "work_end": settings["work_end"],
+                "night_start": settings["night_start"],
+            },
+            "orphan_checkins": int(orphans or 0),
+            "orphan_checkins_estimate": int(orphans or 0),
+            "settings": settings,
+            "end_note": (
+                "Закрытый сеанс заканчивается временем IN. Открытый и прерванный сеанс используют effective_end_msk. "
+                "Лицензие-часы обрезаются границами периода. Наблюдаемый пик — нижняя граница занятости, не размер пула."
+            ),
+            "invariants": {
+                "ok": invariants_ok,
+                "pairs": len(pair_rows),
+                "failed": sum(1 for row in pair_rows if not row["ok"]),
+                "peak_concurrent": peak.get("peak") or 0,
+                "license_hours": measured.get("license_hours"),
+                "note": "Для каждой пары сервер × фича сумма закрытых, открытых и прерванных сеансов равна числу сеансов, лицензие-часы неотрицательны.",
+            },
+            "invariant_pairs": pair_rows[:40],
+            "quality_note": (
+                "Автоматические выводы о фактической длительности удержания разрешены только при качестве журнала ok. "
+                "Для источников с редкими IN открытые сеансы помечаются как неподтверждённые."
+            ),
         }
     finally:
         connection.close()
