@@ -83,8 +83,8 @@
         </section>
         <section class="panel trend-panel">
           <div class="panel-head">
-            <div><h2>Динамика обращений</h2><p id="trend-caption" class="quiet">Выдачи, отказы, возвраты и доля отказов</p></div>
-            <div class="legend"><span><i class="swatch green"></i>Выдачи</span><span><i class="swatch red"></i>Отказы</span><span><i class="swatch gold"></i>Очередь</span></div>
+            <div><h2>Динамика обращений</h2><p id="trend-caption" class="quiet">Отдельные ряды обращений, выдач, отказов и возвратов</p></div>
+            <div class="legend"><span><i class="swatch blue"></i>Обращения</span><span><i class="swatch green"></i>Выдачи</span><span><i class="swatch red"></i>Отказы</span><span><i class="swatch gold"></i>Возвраты</span><span><i class="swatch violet"></i>Доля отказов</span><span>Пунктир — предыдущий период</span></div>
           </div>
           <div id="trend" class="trend"></div>
         </section>
@@ -101,19 +101,29 @@
           </section>
         </div>
         <div class="two-col">
-          <section class="panel"><div class="panel-head"><div><h2>Серверы</h2><p class="quiet">До 20 строк рейтинга; полный список — в таблице ниже</p></div></div><div id="servers-table" class="table-scroll"></div></section>
-          <section class="panel"><div class="panel-head"><div><h2>Фичи лицензий</h2><p class="quiet">До 15 по количеству обращений</p></div></div><div id="features-table" class="table-scroll"></div></section>
+          <section class="panel"><div class="panel-head"><div><h2>Серверы</h2><p class="quiet" id="servers-limit">Показаны первые 20 серверов по числу обращений. Полный список — в таблице ниже.</p></div></div><div id="servers-table" class="table-scroll"></div></section>
+          <section class="panel"><div class="panel-head"><div><h2>Фичи лицензий</h2><p class="quiet" id="features-limit">Показаны первые 15 фич по числу обращений. Наведите на имя фичи, чтобы увидеть описание.</p></div></div><div id="features-table" class="table-scroll"></div></section>
         </div>
         <div class="two-col">
-          <section class="panel"><div class="panel-head"><div><h2>Активные пользователи</h2><p class="quiet">До 15 по количеству обращений</p></div></div><div id="users-table" class="table-scroll"></div></section>
+          <section class="panel"><div class="panel-head"><div><h2>Активные пользователи</h2><p class="quiet" id="users-limit">Показаны первые 15 пользователей по числу обращений. Полный список — в таблице ниже.</p></div></div><div id="users-table" class="table-scroll"></div></section>
           <section class="panel"><div class="panel-head"><div><h2>Длительность сеансов</h2><p class="quiet">Закрытые сеансы выбранного периода</p></div></div><div id="session-summary" class="session-summary"></div><div id="duration" class="bars"></div></section>
         </div>
         <section class="panel">
           <div class="panel-head">
-            <div><h2>Полные рейтинги</h2><p class="quiet">Пагинация и сортировка по спросу, отказам и доле отказов</p></div>
+            <div><h2>Полные рейтинги</h2><p class="quiet" id="rank-note">Полный список с пагинацией. На обзоре показаны первые 20 серверов, 15 фич и 15 пользователей по обращениям.</p></div>
             <div class="head-actions">
               <select id="rank-kind"><option value="servers">Серверы</option><option value="features">Фичи</option><option value="users">Пользователи</option></select>
-              <select id="rank-sort"><option value="attempts">Обращения</option><option value="denials">Отказы</option><option value="rate">Доля отказов</option></select>
+              <select id="rank-sort">
+                <option value="attempts">Обращения</option>
+                <option value="name">Название</option>
+                <option value="checkouts">Выдачи</option>
+                <option value="denials">Отказы</option>
+                <option value="rate">Доля отказов</option>
+                <option value="users">Затронутые пользователи</option>
+                <option value="hold">Длительность удержания</option>
+                <option value="peak">Наблюдаемый пик</option>
+              </select>
+              <a class="button secondary" id="rank-export" href="/api/analytics/ranking.csv">↓ Рейтинг CSV</a>
             </div>
           </div>
           <div id="rank-full" class="table-scroll"></div>

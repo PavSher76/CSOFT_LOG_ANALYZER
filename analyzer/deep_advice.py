@@ -20,7 +20,7 @@ from analyzer.service import Query
 from analyzer.store import connect
 from analyzer.timezones import MSK
 
-PROMPT_VERSION = "todo2-llm-1"
+PROMPT_VERSION = "todo2-llm-2"
 _JOBS: dict[str, dict] = {}
 _LOCK = threading.Lock()
 
@@ -30,20 +30,28 @@ SYSTEM = """Ты аналитик серверов лицензий Model Studio
 Если ёмкость неизвестна или журнал возвратов неполный, явно ограничь вывод.
 Не предлагай закупку лицензий как решение отказов доступа, версии, резервирования или инфраструктуры.
 Если ёмкость пула неизвестна, не предлагай увеличить число лицензий: сначала нужно подтвердить ёмкость.
-Верни JSON со полями:
-summary, denials, pools, lifecycle, management, recommendations, action_plan, confidence.
-recommendations — массив объектов {priority, server, feature, reason_class, fact_ids, action, expected_effect, applicability, metric}.
-action_plan — объект {days_7, days_30, days_90, hypotheses, roles}.
-Каждый существенный вывод помечай фактами или словом «гипотеза».
+Не называй DENIED отказами доступа: доступ — отдельный класс access. UNSUPPORTED — отдельный тип события; не вычисляй его процент. Доля отказов не равна эффективности использования лицензий. IN/OUT не является долей возвращённых сеансов.
+Система сама формирует числовое резюме и план по причинам. Твоя задача — сформулировать конкретные проверяемые гипотезы о причинах, связи между фактами, скрытых ограничениях и мерах управления. Не повторяй одинаковую проверку ёмкости для каждого пула. Не копируй JSON с цифрами в текстовые поля.
+Верни только JSON вида {"hypotheses":[{"topic":"capacity", "text":"Конкретная проверяемая гипотеза, возможная причина и проверочное действие", "fact_ids":["id_факта"]}]}.
+Дай до пяти гипотез без чисел, каждую по отдельной теме: capacity, version, reserved, access, lifecycle, quality, demand, infrastructure. Не повторяй вывод о проверке ёмкости для нескольких пулов. Для каждой используй реальные идентификаторы фактов из пакета. Различай гипотезу и установленную причину. Если доказательств недостаточно, верни пустой массив.
 """
 
 SCHEMA_KEYS = ("summary", "denials", "pools", "lifecycle", "management", "recommendations", "action_plan", "confidence")
+HYPOTHESES_SCHEMA = {
+    "type": "object", "required": ["hypotheses"], "additionalProperties": False,
+    "properties": {"hypotheses": {"type": "array", "maxItems": 5, "items": {
+        "type": "object", "required": ["topic", "text", "fact_ids"], "additionalProperties": False,
+        "properties": {"topic": {"type": "string", "enum": ["capacity", "version", "reserved", "access", "lifecycle", "quality", "demand", "infrastructure"]},
+                       "text": {"type": "string", "maxLength": 500},
+                       "fact_ids": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string"}}},
+    }}},
+}
 
 
 def fact_pack(database, query: Query) -> dict:
     query, period = apply_period(query)
     version = current_version(database)
-    key = query_key(query, version, "fact_pack")
+    key = query_key(query, version, "fact_pack:" + PROMPT_VERSION)
     hit = cache_get(key)
     if hit is not None:
         return hit
@@ -71,6 +79,21 @@ def fact_pack(database, query: Query) -> dict:
     add("kpi.peak", "kpi", {"value": totals.get("peak_concurrent"), "note": "наблюдаемый пик, не размер пула"}, "sessions")
     for row in denials.get("classes") or []:
         add(f"denial.class.{row['class']}", "denial_class", row, "events")
+    matrix = denials.get("matrix") or []
+    selected_rows = {(row["server_id"], row["feature"]): row for row in
+                     sorted(matrix, key=lambda row: -int(row.get("denials") or 0))[:12]}
+    for reason in {row["class"] for row in denials.get("classes") or []}:
+        def class_events(row):
+            return sum(int(item.get("events") or 0) for item in row.get("classes") or [] if item["class"] == reason)
+
+        for row in sorted(matrix, key=lambda row: -class_events(row))[:2]:
+            if class_events(row):
+                selected_rows[(row["server_id"], row["feature"])] = row
+    for row in sorted(selected_rows.values(), key=lambda row: (-int(row.get("denials") or 0), row["server_id"], row["feature"])):
+        add(f"denial.pool.{row['server_id']}.{row['feature']}", "denial_pool", {
+            key: row.get(key) for key in ("server_id", "feature", "attempts", "denials", "denial_rate", "classes",
+                                          "denied_users", "repeat_users", "peak_hour", "recurrence_days")
+        }, "events")
     for row in (pools.get("pools") or [])[:12]:
         add(f"pool.{row['server_id']}.{row['feature']}", "pool", {
             "server_id": row["server_id"],
@@ -80,6 +103,8 @@ def fact_pack(database, query: Query) -> dict:
             "reserved_denials": row["reserved_denials"],
             "capacity_known": row["capacity_known"],
             "assessment": row["assessment"],
+            **{key: row.get(key) for key in ("attempts", "denials", "denial_rate", "denied_users", "confirmed_capacity",
+                                            "observed_peak", "journal_quality", "retry_events", "long_holds")},
         }, "events")
     add("lifecycle.returns", "lifecycle", lifecycle.get("events"), "events")
     add("lifecycle.sessions", "lifecycle", lifecycle.get("sessions"), "sessions")
@@ -209,7 +234,7 @@ def latest_report(database, query: Query) -> dict:
     previous = current or _load_latest_done(database, scope, query, period)
     last_attempt = running_view or _load_latest_any(database, scope, query, period)
     stored_version = (previous or {}).get("data_version") or ""
-    stale = bool(previous and stored_version and stored_version != data_version)
+    stale = bool(previous and (stored_version != data_version or previous.get("prompt_version") != PROMPT_VERSION))
     shown = running_view or last_attempt or previous or {}
     return {
         "period": period,
@@ -250,15 +275,31 @@ def render_markdown(report: dict, pack: dict | None = None) -> str:
     ):
         lines.append(f"## {title}")
         value = body.get(key)
-        lines.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False) if value else "—")
+        lines.append(value if isinstance(value, str) else "Отчёт предыдущего формата. Сформируйте новый анализ." if value else "—")
         lines.append("")
     lines.append("## Рекомендации")
     for item in body.get("recommendations") or []:
-        lines.append(f"- [{item.get('priority')}] {item.get('server')} {item.get('feature')}: {item.get('action')}")
+        target = " / ".join(filter(None, (item.get("server"), item.get("feature")))) or "Все источники"
+        lines.append(f"- **{target}** ({'высокий' if item.get('priority') == 'high' else 'средний'} приоритет). {item.get('action')}")
+        for key, label in (("expected_effect", "Ожидаемый эффект"), ("applicability", "Условия"), ("metric", "Контроль")):
+            if item.get(key):
+                lines.append(f"  - {label}: {item[key]}")
+        if item.get("fact_ids"):
+            lines.append("  - Факты: " + ", ".join(item["fact_ids"]))
     lines.append("")
     lines.append("## План действий")
     plan = body.get("action_plan") or {}
-    lines.append(json.dumps(plan, ensure_ascii=False, indent=2))
+    for key, title in (("days_7", "7 дней"), ("days_30", "30 дней"), ("days_90", "90 дней"), ("roles", "Ответственные роли")):
+        values = plan.get(key) or []
+        if isinstance(values, list) and all(isinstance(value, str) for value in values):
+            lines.append(f"### {title}")
+            lines.extend(f"- {value}" for value in values)
+    lines.append("")
+    lines.append("## Гипотезы LLM для проверки")
+    for item in body.get("hypotheses") or []:
+        lines.append(f"- {item['text']} (факты: {', '.join(item['fact_ids'])}).")
+    if not body.get("hypotheses"):
+        lines.append("Дополнительные гипотезы, прошедшие проверку ссылок на факты, отсутствуют.")
     if pack:
         lines.append("")
         lines.append("## Фактические показатели")
@@ -293,25 +334,44 @@ def _run_job(database, query: Query, job_id: str) -> None:
             info["model"],
             timeout=300,
             cancel_check=lambda: _cancelled(job_id),
+            response_format=HYPOTHESES_SCHEMA,
+            num_predict=800,
         )
         if _cancelled(job_id):
             _finish_cancelled(job_id)
             return
         parsed = parse_model_json(raw)
         if parsed is None:
-            _finish(database, job_id, pack, {"raw": raw[:4000]}, "Модель ответила не в формате JSON.", info)
-            return
-        checked = validate_report(parsed, pack)
-        _finish(database, job_id, pack, checked, None if checked.get("ok") else checked.get("error"), info)
+            checked = _fact_only_report(pack, "Модель вернула незавершённый или невалидный JSON.")
+        else:
+            checked = validate_report(parsed, pack)
+            if not checked.get("ok"):
+                checked = _fact_only_report(pack, checked.get("error") or "Ответ модели не прошёл проверку.")
+        _finish(database, job_id, pack, checked, None, info)
     except OllamaCancelled:
         _finish_cancelled(job_id)
     except OllamaError as exc:
-        _finish(database, job_id, pack, None, str(exc), info)
+        if pack.get("facts"):
+            _finish(database, job_id, pack, _fact_only_report(pack, str(exc)), None, info)
+        else:
+            _finish(database, job_id, pack, None, str(exc), info)
     except Exception as exc:
         _finish(database, job_id, pack, None, str(exc), info)
 
 
+def _fact_only_report(pack: dict, warning: str) -> dict:
+    result = validate_report({"hypotheses": []}, pack)
+    result["meta"]["model_warning"] = warning
+    result["report"]["confidence"] += " Гипотезы LLM недоступны: " + warning + " Показан проверенный анализ фактов."
+    return result
+
+
 def validate_report(data: dict, pack: dict) -> dict:
+    # Новый контракт выдаёт только гипотезы; старые структурированные ответы остаются допустимыми.
+    if isinstance(data.get("hypotheses"), list) and any(key not in data for key in SCHEMA_KEYS):
+        # Ignore extra legacy fields if Ollama returns an otherwise valid hypotheses array.
+        data = {**{key: [] if key == "recommendations" else {} if key == "action_plan" else "" for key in SCHEMA_KEYS},
+                "hypotheses": data["hypotheses"]}
     if "action_plan" not in data:
         data["action_plan"] = {
             "days_7": [],
@@ -322,8 +382,8 @@ def validate_report(data: dict, pack: dict) -> dict:
         }
     missing = [key for key in SCHEMA_KEYS if key not in data]
     facts = {item["id"]: item for item in pack.get("facts") or []}
-    servers = {item["payload"].get("server_id") for item in pack.get("facts") or [] if item["kind"] in {"pool", "quality"}}
-    features = {item["payload"].get("feature") for item in pack.get("facts") or [] if item["kind"] == "pool"}
+    servers = {item["payload"].get("server_id") for item in pack.get("facts") or [] if item["kind"] in {"pool", "denial_pool", "quality"}}
+    features = {item["payload"].get("feature") for item in pack.get("facts") or [] if item["kind"] in {"pool", "denial_pool"}}
     for item in pack.get("facts") or []:
         if item.get("kind") != "sample":
             continue
@@ -336,7 +396,6 @@ def validate_report(data: dict, pack: dict) -> dict:
     if missing:
         issues.append("Нет обязательных полей: " + ", ".join(missing))
     recommendations = data.get("recommendations") if isinstance(data.get("recommendations"), list) else []
-    clean_recs = []
     known_numbers = set(re.findall(r"\d+", json.dumps(pack, ensure_ascii=False, default=str)))
     period = pack.get("period") or {}
     for key in ("from_day", "to_day", "from", "to", "history_from", "history_to"):
@@ -349,7 +408,7 @@ def validate_report(data: dict, pack: dict) -> dict:
         if isinstance(row, dict) and row.get("ratio") is not None:
             known_numbers.add(str(int(round(abs(float(row["ratio"])) * 100))))
             known_numbers.add(str(int(round(abs(float(row["ratio"])) * 1000) / 10)).replace(".0", ""))
-    blob = json.dumps(data, ensure_ascii=False)
+    blob = json.dumps({key: value for key, value in data.items() if key != "hypotheses"}, ensure_ascii=False)
     for match in re.finditer(r"\d{2,}", blob):
         if match.start() and blob[match.start() - 1] == ".":
             continue
@@ -357,11 +416,6 @@ def validate_report(data: dict, pack: dict) -> dict:
         if number not in known_numbers and int(number) >= 100:
             issues.append(f"Неподтверждённое число {number}")
             break
-    capacity_known = any(
-        (item.get("payload") or {}).get("capacity_known")
-        for item in pack.get("facts") or []
-        if item.get("kind") == "pool"
-    )
     for item in recommendations:
         if not isinstance(item, dict):
             continue
@@ -382,13 +436,9 @@ def validate_report(data: dict, pack: dict) -> dict:
         if reason in {"access", "version", "reserved", "unavailable"} and re.search(r"закуп|купить|добавить лиценз", action, re.IGNORECASE):
             issues.append("Закупка предложена для отказа, который не является дефицитом")
             continue
-        if not capacity_known and re.search(r"закуп|купить|увеличить количество лиценз|добавить лиценз", action, re.IGNORECASE):
-            item = dict(item)
-            item["action"] = "Сначала подтвердить ёмкость пула: наблюдаемый пик не равен числу лицензий. " + action
-            item["applicability"] = "только после подтверждения ёмкости"
-        clean_recs.append(item)
-    report = {key: data.get(key) for key in SCHEMA_KEYS}
-    report["recommendations"] = clean_recs
+    from analyzer.report_narrative import build_narrative
+
+    report = build_narrative(pack, data)
     return {
         "ok": not issues,
         "error": "; ".join(issues) if issues else None,
@@ -405,9 +455,28 @@ def validate_report(data: dict, pack: dict) -> dict:
 
 
 def _public_pack(pack: dict) -> dict:
+    # Модели нужны репрезентативные факты, а не все вложенные временные ряды.
+    compact_keys = {
+        "denial_class": ("class", "events", "users", "servers", "features", "share_of_denials"),
+        "denial_pool": ("server_id", "feature", "attempts", "denials", "denial_rate", "classes", "denied_users", "repeat_users", "peak_hour", "recurrence_days"),
+        "pool": ("server_id", "feature", "attempts", "denials", "capacity_denials", "access_denials", "reserved_denials", "capacity_known", "confirmed_capacity", "observed_peak", "journal_quality", "retry_events", "long_holds"),
+        "quality": ("server_id", "outs", "inns", "quality", "hold_conclusions_allowed"),
+    }
+    selected = {kind: sorted(
+        (item for item in pack.get("facts") or [] if item.get("kind") == kind),
+        key=lambda item: -int((item.get("payload") or {}).get(metric) or 0),
+    )[:limit] for kind, metric, limit in (("denial_pool", "denials", 6), ("pool", "capacity_denials", 6), ("quality", "outs", 4))}
+    selected_ids = {item["id"] for rows in selected.values() for item in rows}
     facts = []
     for item in pack.get("facts") or []:
+        kind = item.get("kind")
+        if kind in selected and item["id"] not in selected_ids:
+            continue
         payload = dict(item.get("payload") or {})
+        if kind in compact_keys:
+            payload = {key: payload[key] for key in compact_keys[kind] if key in payload}
+        if kind == "denial_pool" and isinstance(payload.get("classes"), list):
+            payload["classes"] = {row["class"]: row.get("events") for row in payload["classes"]}
         rows = payload.get("rows")
         if isinstance(rows, list):
             payload["rows"] = [
@@ -419,7 +488,7 @@ def _public_pack(pack: dict) -> dict:
                     "class": row.get("class"),
                     "reason": str(row.get("reason") or "")[:120],
                 }
-                for row in rows[:8]
+                for row in rows[:3]
             ]
         facts.append({
             "id": item.get("id"),
@@ -642,7 +711,8 @@ def _payload_matches(payload: dict, query: Query, period: dict) -> bool:
 
 def _load_current_done(database, scope: str, data_version: str, query: Query, period: dict) -> dict | None:
     for payload in _iter_scope_payloads(database, scope, query, period):
-        if payload.get("status") == "done" and (payload.get("data_version") or "") == data_version:
+        if (payload.get("status") == "done" and (payload.get("data_version") or "") == data_version
+                and payload.get("prompt_version") == PROMPT_VERSION):
             return payload
     return None
 

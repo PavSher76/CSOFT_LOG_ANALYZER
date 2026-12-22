@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from analyzer.advice import advise
-from analyzer.analytics import analytics, ranking_page
+from analyzer.analytics import analytics, export_ranking_csv, ranking_page
 from analyzer.capacity import assess
 from analyzer.deep_advice import cancel_job, job_status, latest_report, render_markdown, start_report
 from analyzer.insights import denial_report, event_page, export_summary_csv, lifecycle_report, pools_report
@@ -221,6 +221,7 @@ def api_analytics_ranking(
     offset: int = 0,
     limit: int = 50,
     sort: str = "attempts",
+    dir: str = "desc",
 ) -> dict:
     return ranking_page(
         None,
@@ -229,6 +230,35 @@ def api_analytics_ranking(
         offset=offset,
         limit=limit,
         sort=sort,
+        direction=dir,
+    )
+
+
+@app.get("/api/analytics/ranking.csv")
+def api_analytics_ranking_csv(
+    from_: str | None = Query(None, alias="from"),
+    to: str | None = None,
+    servers: str | None = None,
+    feature: str | None = None,
+    user: str | None = None,
+    exact: str | None = None,
+    denial_class: str | None = None,
+    period: str | None = None,
+    kind: str = "users",
+    sort: str = "attempts",
+    dir: str = "desc",
+) -> StreamingResponse:
+    filename = f"modelstudio-ranking-{kind}-{sort}.csv"
+    return StreamingResponse(
+        export_ranking_csv(
+            None,
+            _report_query(from_, to, servers, feature, user, exact, denial_class, period, None),
+            kind=kind,
+            sort=sort,
+            direction=dir,
+        ),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
 
 

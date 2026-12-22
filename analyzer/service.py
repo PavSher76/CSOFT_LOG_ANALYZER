@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from analyzer.features import feature_descriptions
 from analyzer.flexcodes import reason_ru
 from analyzer.models import USER_KINDS, LogEvent
 from analyzer.parser import iter_log_files, open_log_stream
@@ -879,6 +880,7 @@ def meta(database: Path | str | None = None) -> dict:
         "warnings": ["Сводка ещё не собрана."],
         "servers": [],
         "features": [],
+        "feature_descriptions": {},
         "range": None,
         "loading": is_loading(),
         "progress": None,
@@ -979,6 +981,7 @@ def meta(database: Path | str | None = None) -> dict:
         "warnings": warnings,
         "servers": server_payload,
         "features": features,
+        "feature_descriptions": feature_descriptions(features),
         "range": span,
         "loading": loading,
         "progress": progress,

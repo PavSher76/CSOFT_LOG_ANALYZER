@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from analyzer.analytics import analytics, ranking_page
+from analyzer.analytics import analytics, export_ranking_csv, ranking_page
+from analyzer.features import feature_description
 from analyzer.deep_advice import fact_pack, validate_report
 from analyzer.demo_data import write_demo
 from analyzer.flexcodes import classify_denial
@@ -108,6 +109,11 @@ class ReportTests(unittest.TestCase):
         report = analytics(None, query_from_values())
         self.assertEqual(report["totals"]["attempts"], 16)
         self.assertEqual(report["totals"]["denials"], 4)
+        self.assertTrue(report["trend"])
+        self.assertIn("checkins", report["trend"][0])
+        self.assertIn("denial_rate", report["trend"][0])
+        self.assertIn("attempts", report["trend"][0])
+        self.assertIn("trend_compare", report)
         classes = denial_report(None, query_from_values())
         self.assertTrue(classes["class_sum_matches"])
         self.assertEqual(classes["class_sum"], classes["denials"])
@@ -247,6 +253,38 @@ class ReportTests(unittest.TestCase):
         self.assertGreaterEqual(page["total"], 1)
         rates = [row["denial_rate"] for row in page["rows"]]
         self.assertEqual(rates, sorted(rates, reverse=True))
+        self.assertIn("limit_note", page)
+        self.assertTrue(page["rows"][0]["description"])
+        self.assertIn("denied_users", page["rows"][0])
+        self.assertIn("hold_seconds", page["rows"][0])
+        self.assertIn("observed_peak", page["rows"][0])
+
+    def test_ranking_sorts_users_hold_and_peak(self):
+        write_demo(self.logs)
+        load_demo(self.logs)
+        report = analytics(None, query_from_values())
+        self.assertEqual(report["ranking_limits"]["features"]["limit"], 15)
+        self.assertIn("обращен", report["ranking_limits"]["features"]["note"])
+        self.assertTrue(report["features"][0]["description"])
+        for sort, field in (("users", "denied_users"), ("hold", "hold_seconds"), ("peak", "observed_peak")):
+            page = ranking_page(None, query_from_values(), kind="features", sort=sort, limit=10)
+            values = [row[field] or 0 for row in page["rows"]]
+            self.assertEqual(values, sorted(values, reverse=True))
+        users = ranking_page(None, query_from_values(), kind="users", sort="peak", limit=10)
+        peaks = [row["observed_peak"] or 0 for row in users["rows"]]
+        self.assertEqual(peaks, sorted(peaks, reverse=True))
+        ascending = ranking_page(None, query_from_values(), kind="features", sort="checkouts", direction="asc", limit=10)
+        checkouts = [row["checkouts"] or 0 for row in ascending["rows"]]
+        self.assertEqual(checkouts, sorted(checkouts))
+        self.assertEqual(ascending["dir"], "asc")
+        named = ranking_page(None, query_from_values(), kind="features", sort="name", direction="asc", limit=10)
+        names = [str(row["name"] or "").casefold() for row in named["rows"]]
+        self.assertEqual(names, sorted(names))
+        exported = "".join(export_ranking_csv(None, query_from_values(), kind="features", sort="peak"))
+        self.assertIn("observed_peak", exported)
+        self.assertIn("MSCS_Pipe", exported)
+        self.assertIn("трубопровод", feature_description("MSCS_Pipe").lower())
+        self.assertIn("Подписочная", feature_description("ModelStudioCS_Pipeline_Subs"))
 
 
 class LlmValidationTests(unittest.TestCase):

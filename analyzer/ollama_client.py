@@ -51,19 +51,23 @@ def status() -> dict:
     return {"ok": True, "host": host(), "model": model, "models": models, "error": None}
 
 
-def chat(system: str, user: str, model: str, timeout: float = 180, cancel_check=None) -> str:
+def chat(system: str, user: str, model: str, timeout: float = 180, cancel_check=None,
+         *, response_format: dict | None = None, num_predict: int | None = None) -> str:
     streaming = cancel_check is not None
+    options = {"temperature": 0.2}
+    if num_predict is not None:
+        options["num_predict"] = num_predict
     body = json.dumps(
         {
             "model": model,
             "stream": streaming,
-            "format": "json",
+            "format": response_format or "json",
             "think": False,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            "options": {"temperature": 0.2},
+            "options": options,
         }
     ).encode("utf-8")
     request = urllib.request.Request(

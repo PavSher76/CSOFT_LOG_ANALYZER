@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from analyzer.aggregates import daily_where, ensure_aggregates
+from analyzer.features import feature_description
 from analyzer.flexcodes import CLASS_RU, class_ru, reason_ru
 from analyzer.periods import compare_values
 from analyzer.report import apply_period, cache_get, cache_put, current_version, query_key, run_heavy
 from analyzer.service import Query, _event_where, _session_where, stream_concurrency
 from analyzer.store import connect
+
+_PREVIEW_LIMITS = {"servers": 20, "features": 15, "users": 15}
+_RANK_SORTS = {"name", "attempts", "checkouts", "denials", "rate", "users", "hold", "peak"}
 
 _COUNTS = """
     COUNT(*) FILTER (WHERE kind IN ('out', 'denied', 'queued')) AS attempts,
@@ -53,6 +57,8 @@ def _empty() -> dict:
         "range": None,
         "granularity": "day",
         "trend": [],
+        "trend_previous": [],
+        "trend_compare": {"available": False, "note": "Нет ряда для сравнения."},
         "heatmap": [],
         "heatmap_denials": [],
         "servers": [],
@@ -64,6 +70,7 @@ def _empty() -> dict:
                      "duration": [{**item, "count": 0} for item in _DURATION_BINS]},
         "period": None,
         "comparison": None,
+        "ranking_limits": _ranking_limits([], [], []),
         "definitions": _definitions(),
     }
 
@@ -78,6 +85,8 @@ def _definitions() -> dict:
         "denial_rate": "Отказы / обращения. Фильтр класса отказа не меняет знаменатель без отдельной пометки.",
         "license_hours": "Наблюдаемые лицензие-часы внутри выбранного периода.",
         "peak_concurrent": "Наблюдаемый пик одновременной занятости, не размер пула.",
+        "denied_users": "Уникальные пользователи с отказами. Для строки пользователя это 1, если у него были отказы.",
+        "hold_seconds": "Длительность удержания: для серверов и фич средние лицензие-секунды на начатый сеанс, для пользователя средняя длительность закрытых сеансов.",
     }
 
 
@@ -139,20 +148,29 @@ def _analytics(database, query: Query, period: dict) -> dict:
             if first and last:
                 if use_daily:
                     result["trend"] = _daily_trend(connection, query, granularity)
+                    result["trend"] = _fill_trend(result["trend"], period, granularity)
+                    result["trend_previous"], result["trend_compare"] = _trend_previous(
+                        connection, query, period, granularity, use_daily
+                    )
                     result["heatmap"] = _daily_heatmap(connection, query, denied_only=False)
                     result["heatmap_denials"] = _daily_heatmap(connection, query, denied_only=True)
                     result["servers"] = _daily_ranking(connection, query, "server_id", 20)
                     result["features"] = _daily_ranking(connection, query, "feature", 15)
                     result["users"] = _user_ranking(connection, query, 15)
+                    _enrich_preview_rankings(connection, query, result)
                     result["denial_codes"] = _daily_codes(connection, query)
                     result["denial_classes"] = _daily_classes(connection, query)
                 else:
-                    result["trend"] = _trend(connection, where, args, granularity)
+                    result["trend"] = _fill_trend(_trend(connection, where, args, granularity), period, granularity)
+                    result["trend_previous"], result["trend_compare"] = _trend_previous(
+                        connection, query, period, granularity, use_daily
+                    )
                     result["heatmap"] = _heatmap(connection, where, args, denied_only=False)
                     result["heatmap_denials"] = _heatmap(connection, where, args, denied_only=True)
                     result["servers"] = _ranking(connection, where, args, "server_id", "server_id", 20)
                     result["features"] = _ranking(connection, where, args, "feature", "feature", 15)
                     result["users"] = _ranking(connection, where, args, "username_fold", "MIN(username)", 15)
+                    _enrich_preview_rankings(connection, query, result)
                     result["denial_codes"] = _codes(connection, where, args)
                     result["denial_classes"] = _classes(connection, where, args)
             sessions = _session_metrics(connection, session_where, session_args, query)
@@ -201,6 +219,98 @@ def _daily_totals(connection, query: Query) -> dict:
         row["first_msk"] = row["first_msk"] + "T00:00:00+03:00"
         row["last_msk"] = row["last_msk"] + "T23:59:59+03:00"
     return row
+
+
+def _blank_trend_point(day: str) -> dict:
+    return _with_rate({
+        "day": day,
+        "attempts": 0,
+        "checkouts": 0,
+        "checkins": 0,
+        "denials": 0,
+        "queued": 0,
+        "unsupported": 0,
+        "issued": 0,
+        "returned": 0,
+    })
+
+
+def _fill_trend(rows: list[dict], period: dict, granularity: str) -> list[dict]:
+    if granularity == "hour" or not period.get("from_day") or not period.get("to_day"):
+        return rows
+    start = datetime.fromisoformat(period["from_day"]).date()
+    end = datetime.fromisoformat(period["to_day"]).date()
+    by_day = {str(row.get("day") or "")[:10]: row for row in rows}
+    filled = []
+    if granularity == "week":
+        cursor = start - timedelta(days=start.weekday())
+        step = timedelta(days=7)
+    elif granularity == "month":
+        cursor = start.replace(day=1)
+        step = None
+    else:
+        cursor = start
+        step = timedelta(days=1)
+    while cursor <= end:
+        key = cursor.isoformat()
+        point = dict(by_day.get(key) or _blank_trend_point(key))
+        point["day"] = key
+        filled.append(_with_rate(point))
+        if granularity == "month":
+            cursor = date(cursor.year + (cursor.month == 12), 1 if cursor.month == 12 else cursor.month + 1, 1)
+        else:
+            cursor += step
+    return filled
+
+
+def _trend_previous(connection, query: Query, period: dict, granularity: str, use_daily: bool) -> tuple[list[dict], dict]:
+    previous = period.get("previous") or {}
+    if previous.get("mode") == "long_term":
+        return [], {
+            "available": True,
+            "mode": "long_term",
+            "complete": True,
+            "note": "Для всего периода ряд сравнивается с предыдущим календарным месяцем.",
+        }
+    if previous.get("mode") != "previous" or not previous.get("available"):
+        return [], {
+            "available": False,
+            "mode": "previous",
+            "complete": False,
+            "note": (previous.get("notes") or ["Предыдущий сопоставимый период журналами не покрыт."])[0],
+        }
+    prev_query = Query(
+        start=previous.get("from"),
+        end=previous.get("to"),
+        servers=query.servers,
+        feature=query.feature,
+        user=query.user,
+        exact=query.exact,
+        denial_class=query.denial_class,
+    )
+    if use_daily:
+        rows = _daily_trend(connection, prev_query, granularity)
+    else:
+        where, args = _event_where(prev_query)
+        rows = _trend(connection, where, args, granularity)
+    prev_period = {
+        "from_day": previous.get("from_day"),
+        "to_day": previous.get("to_day"),
+    }
+    filled = _fill_trend(rows, prev_period, granularity)
+    note = (
+        f"Пунктир — предыдущий период {previous.get('from_day')} — {previous.get('to_day')}."
+        if previous.get("complete")
+        else (previous.get("notes") or ["Предыдущий период покрыт журналами не полностью."])[0]
+    )
+    return filled, {
+        "available": True,
+        "mode": "previous",
+        "complete": bool(previous.get("complete")),
+        "from_day": previous.get("from_day"),
+        "to_day": previous.get("to_day"),
+        "note": note,
+    }
 
 
 def _daily_trend(connection, query: Query, granularity: str) -> list[dict]:
@@ -649,69 +759,403 @@ def _peak_for(database, query: Query, period: dict) -> dict:
     ))
 
 
-def ranking_page(database, query: Query, *, kind: str, offset: int = 0, limit: int = 50, sort: str = "attempts") -> dict:
+def _rank_kind(kind: str) -> str:
+    return kind if kind in {"servers", "features", "users"} else "users"
+
+
+def _rank_column(kind: str) -> str:
+    return {"servers": "server_id", "features": "feature", "users": "username_fold"}[kind]
+
+
+def _ranking_limits(servers: list, features: list, users: list, totals: dict | None = None) -> dict:
+    totals = totals or {}
+    payload = {}
+    labels = {"servers": "серверов", "features": "фич", "users": "пользователей"}
+    rows = {"servers": servers, "features": features, "users": users}
+    total_keys = {"servers": "active_servers", "features": "features", "users": "users"}
+    for kind, limit in _PREVIEW_LIMITS.items():
+        shown = len(rows[kind])
+        total = int(totals.get(total_keys[kind]) or shown)
+        if total <= shown:
+            note = f"Показаны все {shown} {labels[kind]} по числу обращений."
+        else:
+            note = (
+                f"Показаны первые {shown} из {total} {labels[kind]} по числу обращений. "
+                "Полный список, сортировка и экспорт — в таблице ниже."
+            )
+        payload[kind] = {
+            "shown": shown,
+            "limit": limit,
+            "total": total,
+            "sort": "attempts",
+            "note": note,
+        }
+    payload["peak_note"] = "Наблюдаемый пик в полном рейтинге — нижняя граница одновременной занятости, не размер пула."
+    payload["hold_note"] = (
+        "Длительность удержания для серверов и фич — средние наблюдаемые лицензие-секунды на начатый сеанс. "
+        "Для пользователя — средняя длительность закрытых сеансов."
+    )
+    return payload
+
+
+def _enrich_preview_rankings(connection, query: Query, result: dict) -> None:
+    result["servers"] = _enrich_rank_rows(connection, query, "servers", result.get("servers") or [], peaks=False)
+    result["features"] = _enrich_rank_rows(connection, query, "features", result.get("features") or [], peaks=False)
+    user_rows = result.get("users") or []
+    result["users"] = _enrich_rank_rows(
+        connection, query, "users", user_rows, peaks=False,
+        hold_ids=[row["id"] for row in user_rows],
+    )
+    result["ranking_limits"] = _ranking_limits(
+        result["servers"], result["features"], result["users"], result.get("totals")
+    )
+
+
+def _rank_base_rows(connection, query: Query, kind: str) -> list[dict]:
+    use_events = bool(query.user or query.exact)
+    if kind == "users":
+        if use_events:
+            where, args = _event_where(query)
+            rows = connection.execute(
+                f"""
+                SELECT username_fold AS id, MIN(username) AS name, {_COUNTS}
+                FROM events WHERE {where} AND username_fold IS NOT NULL AND username_fold <> ''
+                GROUP BY username_fold
+                """,
+                args,
+            )
+        else:
+            where, args = daily_where(query, table="user_daily")
+            rows = connection.execute(
+                f"""
+                SELECT username_fold AS id, MIN(username) AS name,
+                       COALESCE(SUM(attempts), 0) AS attempts,
+                       COALESCE(SUM(checkouts), 0) AS checkouts,
+                       COALESCE(SUM(checkins), 0) AS checkins,
+                       COALESCE(SUM(denials), 0) AS denials,
+                       COALESCE(SUM(queued), 0) AS queued,
+                       COALESCE(SUM(unsupported), 0) AS unsupported,
+                       COALESCE(SUM(issued), 0) AS issued,
+                       COALESCE(SUM(returned), 0) AS returned
+                FROM user_daily WHERE {where} AND username_fold <> ''
+                GROUP BY username_fold
+                """,
+                args,
+            )
+        return [_with_rate(dict(row)) for row in rows]
+    column = _rank_column(kind)
+    if use_events:
+        where, args = _event_where(query)
+        rows = connection.execute(
+            f"""
+            SELECT {column} AS id, {column} AS name, {_COUNTS}
+            FROM events WHERE {where} AND {column} IS NOT NULL AND {column} <> ''
+            GROUP BY {column}
+            """,
+            args,
+        )
+    else:
+        where, args = daily_where(query, table="event_daily")
+        rows = connection.execute(
+            f"""
+            SELECT {column} AS id, {column} AS name, {_DAILY_COUNTS}
+            FROM event_daily WHERE {where} AND {column} <> ''
+            GROUP BY {column}
+            """,
+            args,
+        )
+    return [_with_rate(dict(row)) for row in rows]
+
+
+def _denied_users_map(connection, query: Query, kind: str) -> dict[str, int]:
+    column = _rank_column(kind)
+    if kind == "users":
+        return {}
+    if query.user or query.exact or query.denial_class:
+        where, args = _event_where(query)
+        rows = connection.execute(
+            f"""
+            SELECT {column} AS id,
+                   COUNT(DISTINCT NULLIF(username_fold, '')) FILTER (WHERE kind = 'denied') AS denied_users
+            FROM events WHERE {where} AND {column} IS NOT NULL AND {column} <> ''
+            GROUP BY 1
+            """,
+            args,
+        )
+    else:
+        where, args = daily_where(query, table="user_daily")
+        rows = connection.execute(
+            f"""
+            SELECT {column} AS id,
+                   COUNT(DISTINCT username_fold) FILTER (WHERE denials > 0) AS denied_users
+            FROM user_daily WHERE {where} AND {column} <> '' AND username_fold <> ''
+            GROUP BY 1
+            """,
+            args,
+        )
+    return {row["id"]: int(row["denied_users"] or 0) for row in rows}
+
+
+def _hold_map(connection, query: Query, kind: str, ids: list[str] | None = None) -> dict[str, float | None]:
+    column = _rank_column(kind)
+    use_sessions = kind == "users" or bool(query.user or query.exact)
+    if not use_sessions:
+        where, args = daily_where(query, table="session_daily")
+        extra = ""
+        if ids is not None:
+            extra = f" AND {column} = ANY(%s)"
+            args = [*args, list(ids)]
+        rows = connection.execute(
+            f"""
+            SELECT {column} AS id,
+                   COALESCE(SUM(license_seconds), 0) / NULLIF(SUM(started), 0) AS hold_seconds
+            FROM session_daily WHERE {where} AND {column} <> '' {extra}
+            GROUP BY 1
+            """,
+            args,
+        )
+        return {
+            row["id"]: (float(row["hold_seconds"]) if row["hold_seconds"] is not None else None)
+            for row in rows
+        }
+    session_where, args = _session_where(query)
+    extra = ""
+    if ids is not None:
+        extra = f" AND {column} = ANY(%s)"
+        args = [*args, list(ids)]
+    rows = connection.execute(
+        f"""
+        SELECT {column} AS id,
+               AVG(duration_sec) FILTER (WHERE status = 'closed') AS hold_seconds
+        FROM sessions WHERE {session_where} AND {column} IS NOT NULL AND {column} <> '' {extra}
+        GROUP BY 1
+        """,
+        args,
+    )
+    return {
+        row["id"]: (float(row["hold_seconds"]) if row["hold_seconds"] is not None else None)
+        for row in rows
+    }
+
+
+def _peak_map(connection, query: Query, kind: str, ids: list[str] | None = None) -> dict[str, int]:
+    if ids is not None and not ids:
+        return {}
+    column = _rank_column(kind)
+    session_where, args = _session_where(query)
+    extra = ""
+    extra_args: list = []
+    if ids is not None:
+        extra = f" AND {column} = ANY(%s)"
+        extra_args = [list(ids)]
+    clip = []
+    clip_args: list = []
+    if query.start:
+        clip.append("ts >= %s")
+        clip_args.append(query.start)
+    if query.end:
+        clip.append("ts <= %s")
+        clip_args.append(query.end)
+    clip_sql = ("WHERE " + " AND ".join(clip)) if clip else ""
+    before_sql = ""
+    before_args: list = []
+    if query.start:
+        before_sql = """
+        UNION ALL
+        SELECT id, occ AS peak FROM (
+            SELECT DISTINCT ON (id) id, occ
+            FROM running
+            WHERE ts < %s
+            ORDER BY id, ts DESC, delta DESC
+        ) started
+        """
+        before_args = [query.start]
+    rows = connection.execute(
+        f"""
+        WITH edges AS (
+            SELECT {column} AS id, start_msk AS ts, COALESCE(count, 1) AS delta
+            FROM sessions
+            WHERE {session_where} AND {column} IS NOT NULL AND {column} <> ''
+              AND start_msk IS NOT NULL AND start_msk <> '' {extra}
+            UNION ALL
+            SELECT {column} AS id,
+                   COALESCE(NULLIF(effective_end_msk, ''), NULLIF(end_msk, ''), start_msk) AS ts,
+                   -COALESCE(count, 1) AS delta
+            FROM sessions
+            WHERE {session_where} AND {column} IS NOT NULL AND {column} <> ''
+              AND start_msk IS NOT NULL AND start_msk <> '' {extra}
+        ), running AS (
+            SELECT id, ts, delta, SUM(delta) OVER (PARTITION BY id ORDER BY ts, delta) AS occ
+            FROM edges
+        )
+        SELECT id, MAX(peak) AS peak FROM (
+            SELECT id, occ AS peak FROM running {clip_sql}
+            {before_sql}
+        ) peaks
+        GROUP BY id
+        """,
+        [*args, *extra_args, *args, *extra_args, *clip_args, *before_args],
+    )
+    return {row["id"]: int(row["peak"] or 0) for row in rows}
+
+
+def _sort_rank_rows(rows: list[dict], sort: str, direction: str = "desc") -> list[dict]:
+    reverse = direction != "asc"
+    if sort == "name":
+        return sorted(
+            rows,
+            key=lambda row: (str(row.get("name") or row.get("id") or "").casefold(), str(row.get("id") or "")),
+            reverse=reverse,
+        )
+    key_name = {
+        "attempts": "attempts",
+        "checkouts": "checkouts",
+        "denials": "denials",
+        "rate": "denial_rate",
+        "users": "denied_users",
+        "hold": "hold_seconds",
+        "peak": "observed_peak",
+    }.get(sort, "attempts")
+    ordered = sorted(rows, key=lambda row: str(row.get("id") or ""))
+    ordered.sort(key=lambda row: float(row.get(key_name) or 0), reverse=reverse)
+    return ordered
+
+
+def _enrich_rank_rows(
+    connection,
+    query: Query,
+    kind: str,
+    rows: list[dict],
+    *,
+    peaks: bool,
+    peak_ids: list[str] | None = None,
+    hold_ids: list[str] | None = None,
+) -> list[dict]:
+    if not rows:
+        return rows
+    denied = _denied_users_map(connection, query, kind)
+    holds = _hold_map(connection, query, kind, hold_ids)
+    peak_values = _peak_map(connection, query, kind, peak_ids) if peaks else {}
+    for row in rows:
+        item_id = row.get("id")
+        if kind == "users":
+            row["denied_users"] = 1 if (row.get("denials") or 0) > 0 else 0
+        else:
+            row["denied_users"] = denied.get(item_id, 0)
+        row["hold_seconds"] = holds.get(item_id)
+        if peaks:
+            row["observed_peak"] = int(peak_values.get(item_id) or 0)
+        if kind == "features":
+            row["description"] = feature_description(item_id)
+        row["hold_note"] = (
+            "Средняя длительность закрытых сеансов."
+            if kind == "users" or query.user or query.exact
+            else "Средние наблюдаемые лицензие-секунды на начатый сеанс."
+        )
+        if peaks:
+            row["peak_note"] = "Наблюдаемый пик — нижняя граница, не размер пула."
+    return rows
+
+
+def ranking_table(database, query: Query, *, kind: str, sort: str = "attempts", peaks_all: bool = False, direction: str = "desc") -> dict:
     query, period = apply_period(query)
     ensure_aggregates(database)
-    limit = max(1, min(int(limit), 200))
-    offset = max(0, int(offset))
+    kind = _rank_kind(kind)
+    sort = sort if sort in _RANK_SORTS else "attempts"
+    direction = "asc" if direction == "asc" else "desc"
     connection = connect(database, readonly=True)
     try:
-        if kind == "users":
-            where, args = daily_where(query, table="user_daily")
-            total = connection.execute(
-                f"SELECT COUNT(DISTINCT username_fold) FROM user_daily WHERE {where} AND username_fold <> ''",
-                args,
-            ).fetchone()[0]
-            order = {
-                "denials": "denials DESC",
-                "rate": "CASE WHEN SUM(attempts) = 0 THEN 0 ELSE SUM(denials)::float / SUM(attempts) END DESC",
-                "attempts": "attempts DESC",
-                "users": "attempts DESC",
-            }.get(sort, "attempts DESC")
-            rows = [
-                _with_rate(dict(row))
-                for row in connection.execute(
-                    f"""
-                    SELECT username_fold AS id, MIN(username) AS name,
-                           COALESCE(SUM(attempts), 0) AS attempts,
-                           COALESCE(SUM(checkouts), 0) AS checkouts,
-                           COALESCE(SUM(denials), 0) AS denials,
-                           COALESCE(SUM(issued), 0) AS issued
-                    FROM user_daily WHERE {where} AND username_fold <> ''
-                    GROUP BY username_fold
-                    ORDER BY {order}, username_fold
-                    LIMIT %s OFFSET %s
-                    """,
-                    [*args, limit, offset],
-                )
-            ]
-        else:
-            column = "server_id" if kind == "servers" else "feature"
-            where, args = daily_where(query, table="event_daily")
-            total = connection.execute(
-                f"SELECT COUNT(DISTINCT {column}) FROM event_daily WHERE {where} AND {column} <> ''",
-                args,
-            ).fetchone()[0]
-            order = {
-                "denials": "denials DESC",
-                "rate": "CASE WHEN attempts = 0 THEN 0 ELSE denials::float / attempts END DESC",
-                "attempts": "attempts DESC",
-            }.get(sort, "attempts DESC")
-            rows = [
-                _with_rate(dict(row))
-                for row in connection.execute(
-                    f"""
-                    SELECT * FROM (
-                        SELECT {column} AS id, {column} AS name, {_DAILY_COUNTS}
-                        FROM event_daily WHERE {where} AND {column} <> ''
-                        GROUP BY {column}
-                    ) ranked
-                    ORDER BY {order}, id
-                    LIMIT %s OFFSET %s
-                    """,
-                    [*args, limit, offset],
-                )
-            ]
-        return {"period": period, "total": total, "offset": offset, "limit": limit, "rows": rows, "kind": kind}
+        with connection.transaction():
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            connection.execute("SET LOCAL statement_timeout = '180s'")
+            rows = _rank_base_rows(connection, query, kind)
+            need_all_peaks = peaks_all or sort == "peak" or kind in {"servers", "features"}
+            need_all_holds = kind != "users" or sort == "hold" or peaks_all
+            rows = _enrich_rank_rows(
+                connection,
+                query,
+                kind,
+                rows,
+                peaks=need_all_peaks,
+                peak_ids=None if need_all_peaks else [],
+                hold_ids=None if need_all_holds else [],
+            )
+        rows = _sort_rank_rows(rows, sort, direction)
+        return {
+            "period": period,
+            "kind": kind,
+            "sort": sort,
+            "dir": direction,
+            "rows": rows,
+            "total": len(rows),
+            "preview_limit": _PREVIEW_LIMITS[kind],
+            "limit_note": (
+                f"На обзоре показаны первые {_PREVIEW_LIMITS[kind]} строк по обращениям. "
+                "Здесь полный рейтинг с пагинацией."
+            ),
+            "hold_note": (
+                "Длительность удержания для серверов и фич — средние наблюдаемые лицензие-секунды на начатый сеанс. "
+                "Для пользователя — средняя длительность закрытых сеансов."
+            ),
+            "peak_note": "Наблюдаемый пик — нижняя граница одновременной занятости, не размер пула.",
+        }
     finally:
         connection.close()
+
+
+def ranking_page(database, query: Query, *, kind: str, offset: int = 0, limit: int = 50, sort: str = "attempts", direction: str = "desc") -> dict:
+    limit = max(1, min(int(limit), 200))
+    offset = max(0, int(offset))
+    kind = _rank_kind(kind)
+    sort = sort if sort in _RANK_SORTS else "attempts"
+    direction = "asc" if direction == "asc" else "desc"
+    # Для пользователей пик страницы считается после сортировки, кроме сортировки по пику.
+    table = ranking_table(database, query, kind=kind, sort=sort, peaks_all=False, direction=direction)
+    rows = table["rows"]
+    page = rows[offset:offset + limit]
+    if kind == "users" and page:
+        query, _period = apply_period(query)
+        connection = connect(database, readonly=True)
+        try:
+            ids = [row["id"] for row in page]
+            peaks = _peak_map(connection, query, kind, ids) if sort != "peak" else None
+            holds = _hold_map(connection, query, kind, ids) if sort != "hold" else None
+            for row in page:
+                if peaks is not None:
+                    row["observed_peak"] = int(peaks.get(row["id"]) or 0)
+                    row["peak_note"] = "Наблюдаемый пик — нижняя граница, не размер пула."
+                if holds is not None:
+                    row["hold_seconds"] = holds.get(row["id"])
+        finally:
+            connection.close()
+    table["rows"] = page
+    table["offset"] = offset
+    table["limit"] = limit
+    return table
+
+
+def export_ranking_csv(database, query: Query, *, kind: str, sort: str = "attempts", direction: str = "desc"):
+    import csv
+    import io
+
+    table = ranking_table(database, query, kind=kind, sort=sort, peaks_all=True, direction=direction)
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow([
+        "id", "name", "attempts", "checkouts", "denials", "denial_rate",
+        "denied_users", "hold_seconds", "observed_peak", "description",
+    ])
+    for row in table["rows"]:
+        writer.writerow([
+            row.get("id"),
+            row.get("name"),
+            row.get("attempts"),
+            row.get("checkouts"),
+            row.get("denials"),
+            row.get("denial_rate"),
+            row.get("denied_users"),
+            row.get("hold_seconds"),
+            row.get("observed_peak"),
+            row.get("description") or "",
+        ])
+    yield "\ufeff" + buffer.getvalue()
