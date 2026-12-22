@@ -50,6 +50,10 @@ def main(argv: list[str] | None = None) -> None:
     advise_cmd = commands.add_parser("advise", help="Оценка нехватки лицензий и высвобождения, текст пишет Ollama")
     _filter_args(advise_cmd)
 
+    quality_cmd = commands.add_parser("llm-quality", help="Сверить пакет LLM и рекомендации с SQL на трёх периодах")
+    quality_cmd.add_argument("--run-llm", action="store_true", help="Заново сформировать отчёт модели")
+    quality_cmd.add_argument("--period", choices=("month", "quarter", "all"), help="Один период вместо трёх")
+
     serve = commands.add_parser("serve", help="Открыть отчёт в браузере")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=None, help="Порт отчёта. По умолчанию PORT из .env")
@@ -91,6 +95,12 @@ def main(argv: list[str] | None = None) -> None:
         _print_report(args)
     elif command == "advise":
         _print_advise(args)
+    elif command == "llm-quality":
+        from analyzer.llm_quality import evaluate_all, evaluate_period
+        import json
+
+        payload = evaluate_period(None, args.period, run_llm=args.run_llm) if args.period else evaluate_all(None, run_llm=args.run_llm)
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
     else:
         _serve(args)
 

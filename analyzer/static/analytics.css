@@ -78,11 +78,34 @@ input, select { min-width: 0; width: 100%; color: var(--ink); background: white;
 .swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; margin-right: 5px; }
 .green { background: var(--green); }.red { background: var(--red); }.gold { background: var(--gold); }
 .blue { background: #1f4e79; }.violet { background: #6b4c9a; }
-.trend-chart { width: 100%; height: 220px; display: block; }
-.trend-rate { width: 100%; height: 92px; display: block; margin-top: 8px; }
-.trend-hit { fill: transparent; }
-.trend-note { margin-top: 8px; }
-.trend { min-height: 190px; }
+.trend { min-height: 190px; min-width: 0; }
+.trend-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+.trend-legend { gap: 6px; }
+.trend-series { display: inline-flex; align-items: center; gap: 7px; color: var(--ink); background: #fff; border: 1px solid var(--line); padding: 5px 10px; border-radius: 6px; font-size: 12px; }
+.trend-series::before { content: ""; width: 18px; height: 3px; border-radius: 2px; background: var(--series-color); }
+.trend-series[aria-pressed="false"] { opacity: .52; text-decoration: line-through; }
+.trend-compare { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; cursor: pointer; }
+.trend-compare input { width: auto; margin: 0; accent-color: var(--green); }
+.trend-dash { width: 20px; border-top: 2px dashed #82928b; }
+.trend-plots { min-width: 0; }
+.trend-plot { overflow-x: auto; }
+.trend-heading { margin: 0 0 2px; font-size: 12px; font-weight: 650; color: var(--muted); }
+.trend-rate-heading { color: #6b4c9a; margin-top: 12px; }
+.trend-chart { display: block; width: 100%; min-width: 280px; height: auto; touch-action: pan-y; cursor: crosshair; }
+.trend-chart:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; border-radius: 4px; }
+.trend-tick { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+.trend-grid { stroke: #e2e8e3; stroke-width: 1; }
+.trend-grid-vertical { stroke: #eff2ef; stroke-width: 1; }
+.trend-axis { stroke: #b7c5bd; stroke-width: 1; }
+.trend-line { stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.trend-previous { stroke-width: 1.6; stroke-dasharray: 4 5; opacity: .48; }
+.trend-guide { stroke: #82928b; stroke-dasharray: 3 3; stroke-width: 1; pointer-events: none; }
+.trend-details { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 24px; padding: 12px 14px; margin-top: 8px; background: #f5f7f4; border: 1px solid var(--line); border-radius: 8px; font-variant-numeric: tabular-nums; }
+.trend-detail-date { display: grid; gap: 3px; font-weight: 650; min-width: 105px; }
+.trend-detail-date .quiet { font-weight: 400; }
+.trend-detail-metrics { flex: 1; display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 10px; }
+.trend-detail-metric { display: grid; gap: 2px; }
+.trend-detail-metric strong { font-size: 16px; }
 .chart-layout { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; }
 .chart-axis { display: flex; flex-direction: column; justify-content: space-between; color: var(--muted); font-size: 11px; padding-bottom: 26px; text-align: right; }
 .chart-scroll { overflow-x: auto; }

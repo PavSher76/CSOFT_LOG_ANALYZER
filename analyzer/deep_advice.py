@@ -15,12 +15,13 @@ from analyzer.analytics import analytics
 from analyzer.insights import denial_report, event_page, lifecycle_report, pools_report
 from analyzer.ollama_client import OllamaCancelled, OllamaError, chat, host, parse_model_json, status
 from analyzer.periods import CALC_VERSION
+from analyzer.recommendations import check_recommendation, check_recommendations
 from analyzer.report import apply_period, cache_get, cache_put, current_version, query_key
 from analyzer.service import Query
 from analyzer.store import connect
 from analyzer.timezones import MSK
 
-PROMPT_VERSION = "todo2-llm-2"
+PROMPT_VERSION = "todo2-llm-3"
 _JOBS: dict[str, dict] = {}
 _LOCK = threading.Lock()
 
@@ -30,6 +31,8 @@ SYSTEM = """Ты аналитик серверов лицензий Model Studio
 Если ёмкость неизвестна или журнал возвратов неполный, явно ограничь вывод.
 Не предлагай закупку лицензий как решение отказов доступа, версии, резервирования или инфраструктуры.
 Если ёмкость пула неизвестна, не предлагай увеличить число лицензий: сначала нужно подтвердить ёмкость.
+Перераспределение предлагай только как гипотезу после проверки права на перенос и совместимости.
+При неполном журнале IN не утверждай фактическую длительность удержания.
 Не называй DENIED отказами доступа: доступ — отдельный класс access. UNSUPPORTED — отдельный тип события; не вычисляй его процент. Доля отказов не равна эффективности использования лицензий. IN/OUT не является долей возвращённых сеансов.
 Система сама формирует числовое резюме и план по причинам. Твоя задача — сформулировать конкретные проверяемые гипотезы о причинах, связи между фактами, скрытых ограничениях и мерах управления. Не повторяй одинаковую проверку ёмкости для каждого пула. Не копируй JSON с цифрами в текстовые поля.
 Верни только JSON вида {"hypotheses":[{"topic":"capacity", "text":"Конкретная проверяемая гипотеза, возможная причина и проверочное действие", "fact_ids":["id_факта"]}]}.
@@ -108,6 +111,14 @@ def fact_pack(database, query: Query) -> dict:
         }, "events")
     add("lifecycle.returns", "lifecycle", lifecycle.get("events"), "events")
     add("lifecycle.sessions", "lifecycle", lifecycle.get("sessions"), "sessions")
+    add("lifecycle.cohort", "lifecycle", lifecycle.get("cohort") or {}, "sessions")
+    add("lifecycle.partial_returns", "lifecycle", {
+        "partial_returns": lifecycle.get("partial_returns") or 0,
+        "orphan_checkins": lifecycle.get("orphan_checkins") or 0,
+        "started_before_period": lifecycle.get("started_before_period") or 0,
+        "restarts": lifecycle.get("restarts") or 0,
+    }, "sessions")
+    add("capacity.source", "capacity", pools.get("capacity_source") or {}, "config")
     for row in lifecycle.get("servers") or []:
         add(f"quality.{row['server_id']}", "quality", row, "events")
     sample = []
@@ -137,6 +148,14 @@ def fact_pack(database, query: Query) -> dict:
         "pools": pools.get("pools")[:12],
         "scenarios": pools.get("scenarios"),
         "quality": lifecycle.get("servers"),
+        "capacity_source": pools.get("capacity_source"),
+        "lifecycle": {
+            "events": lifecycle.get("events"),
+            "sessions": lifecycle.get("sessions"),
+            "cohort": lifecycle.get("cohort"),
+            "partial_returns": lifecycle.get("partial_returns"),
+            "orphan_checkins": lifecycle.get("orphan_checkins"),
+        },
         "prompt_version": PROMPT_VERSION,
         "calc_version": CALC_VERSION,
         "data_version": current_version(database),
@@ -144,6 +163,8 @@ def fact_pack(database, query: Query) -> dict:
             "Числа считает приложение.",
             "Закупка не является решением отказов доступа, версии, резервирования и инфраструктуры.",
             "Наблюдаемый пик не равен размеру пула.",
+            "Перераспределение допустимо только при подтверждённой ёмкости, совместимости и праве на перенос.",
+            "Неполное журналирование IN ограничивает выводы о длительности удержания.",
         ],
     }
     pack["pack_id"] = hashlib.sha256(json.dumps(pack, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
@@ -280,12 +301,18 @@ def render_markdown(report: dict, pack: dict | None = None) -> str:
     lines.append("## Рекомендации")
     for item in body.get("recommendations") or []:
         target = " / ".join(filter(None, (item.get("server"), item.get("feature")))) or "Все источники"
-        lines.append(f"- **{target}** ({'высокий' if item.get('priority') == 'high' else 'средний'} приоритет). {item.get('action')}")
+        klass = item.get("reason_class") or "—"
+        status = "подтверждена" if item.get("confirmed") else "требует проверки"
+        lines.append(f"- **{target}** ({'высокий' if item.get('priority') == 'high' else 'средний'} приоритет, класс {klass}, {status}). {item.get('action')}")
         for key, label in (("expected_effect", "Ожидаемый эффект"), ("applicability", "Условия"), ("metric", "Контроль")):
             if item.get(key):
                 lines.append(f"  - {label}: {item[key]}")
         if item.get("fact_ids"):
             lines.append("  - Факты: " + ", ".join(item["fact_ids"]))
+        if item.get("verification_actions"):
+            lines.append("  - Проверочные действия: " + "; ".join(item["verification_actions"]))
+        if item.get("constraints"):
+            lines.append("  - Ограничения: " + "; ".join(item["constraints"]))
     lines.append("")
     lines.append("## План действий")
     plan = body.get("action_plan") or {}
@@ -419,31 +446,30 @@ def validate_report(data: dict, pack: dict) -> dict:
     for item in recommendations:
         if not isinstance(item, dict):
             continue
-        server = item.get("server")
-        feature = item.get("feature")
-        if server and servers and server not in servers:
-            continue
-        if feature and features and feature not in features:
-            continue
-        fact_ids = item.get("fact_ids") or []
-        if isinstance(fact_ids, str):
-            fact_ids = [fact_ids]
-        if any(fact_id not in facts for fact_id in fact_ids):
-            issues.append("Рекомендация ссылается на неизвестный факт")
-            continue
-        action = str(item.get("action") or "")
-        reason = str(item.get("reason_class") or "")
-        if reason in {"access", "version", "reserved", "unavailable"} and re.search(r"закуп|купить|добавить лиценз", action, re.IGNORECASE):
-            issues.append("Закупка предложена для отказа, который не является дефицитом")
-            continue
+        issues.extend(check_recommendation(item, pack))
     from analyzer.report_narrative import build_narrative
 
     report = build_narrative(pack, data)
+    generated_issues = check_recommendations(report.get("recommendations") or [], pack)
+    issues.extend(generated_issues)
+    unconfirmed = [item for item in report.get("recommendations") or [] if not item.get("confirmed")]
+    quality = {
+        "recommendations": len(report.get("recommendations") or []),
+        "complete": not generated_issues,
+        "unconfirmed": len(unconfirmed),
+        "verification_marked": all(item.get("verification_actions") for item in unconfirmed),
+        "purchase_blocked": not any(
+            item.get("reason_class") in {"access", "version"} and re.search(r"закуп|купить|добавить лиценз", str(item.get("action") or ""), re.IGNORECASE)
+            for item in report.get("recommendations") or []
+        ),
+    }
+    unique_issues = list(dict.fromkeys(issues))
     return {
-        "ok": not issues,
-        "error": "; ".join(issues) if issues else None,
+        "ok": not unique_issues,
+        "error": "; ".join(unique_issues) if unique_issues else None,
         "report": report,
-        "issues": issues,
+        "issues": unique_issues,
+        "quality": quality,
         "meta": {
             "model": None,
             "prompt_version": PROMPT_VERSION,
@@ -460,7 +486,8 @@ def _public_pack(pack: dict) -> dict:
         "denial_class": ("class", "events", "users", "servers", "features", "share_of_denials"),
         "denial_pool": ("server_id", "feature", "attempts", "denials", "denial_rate", "classes", "denied_users", "repeat_users", "peak_hour", "recurrence_days"),
         "pool": ("server_id", "feature", "attempts", "denials", "capacity_denials", "access_denials", "reserved_denials", "capacity_known", "confirmed_capacity", "observed_peak", "journal_quality", "retry_events", "long_holds"),
-        "quality": ("server_id", "outs", "inns", "quality", "hold_conclusions_allowed"),
+        "quality": ("server_id", "outs", "inns", "quality", "hold_conclusions_allowed", "source_file"),
+        "capacity": ("source", "dated", "transfer_rights"),
     }
     selected = {kind: sorted(
         (item for item in pack.get("facts") or [] if item.get("kind") == kind),
@@ -512,6 +539,8 @@ def _public_pack(pack: dict) -> dict:
             "months": (comparison.get("months") or [])[-6:],
             "quarters": comparison.get("quarters"),
         },
+        "capacity_source": pack.get("capacity_source"),
+        "lifecycle": pack.get("lifecycle"),
         "rules": pack.get("rules"),
         "prompt_version": pack.get("prompt_version"),
         "calc_version": pack.get("calc_version"),

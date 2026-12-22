@@ -188,92 +188,190 @@ function trendPrevious(report) {
   }
   return report.trend_previous || [];
 }
-function linePath(rows, key, width, height, maximum, pad) {
-  if (!rows.length) return "";
-  return rows.map((row, index) => {
-    const x = pad + (rows.length === 1 ? width / 2 : index * (width - pad * 2) / (rows.length - 1));
-    const y = height - pad - ((row && row[key]) || 0) / maximum * (height - pad * 2);
-    return (index ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1);
-  }).join(" ");
+const trendSeries = [
+  { key: "attempts", label: "Обращения", color: "#1f4e79" },
+  { key: "checkouts", label: "Выдачи", color: "#24765c" },
+  { key: "denials", label: "Отказы", color: "#c05242" },
+  { key: "checkins", label: "Возвраты", color: "#a96f16" },
+];
+const trendRate = { key: "denial_rate", label: "Доля отказов", color: "#6b4c9a" };
+const trendHidden = new Set();
+let trendShowPrevious = true;
+let trendObserver;
+
+function trendSvg(tag, attributes = {}, content = "") {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, String(value));
+  if (content) node.textContent = content;
+  return node;
+}
+function trendDate(value, granularity, short = false) {
+  const day = String(value || "");
+  if (!day) return "—";
+  if (granularity === "month") return day.slice(5, 7) + "." + day.slice(0, 4);
+  const date = short ? day.slice(5, 7) && day.slice(8, 10) + "." + day.slice(5, 7) : dateLabel(day);
+  return granularity === "hour" ? date + " " + day.slice(11, 16) : date;
+}
+function trendValue(row, key) {
+  if (!row || row[key] == null || (key === "denial_rate" && !row.attempts)) return null;
+  return Number(row[key]);
+}
+function trendScale(maximum) {
+  const rough = Math.max(1, maximum) / 5;
+  const power = 10 ** Math.floor(Math.log10(rough));
+  const step = Math.max(1, ([1, 2, 2.5, 5, 10].find((n) => n * power >= rough) || 10) * power);
+  const top = Math.ceil(Math.max(1, maximum) / step) * step;
+  return Array.from({ length: Math.round(top / step) + 1 }, (_, i) => i * step);
+}
+function trendChart({ data, previous, series, width, granularity, percent = false, onSelect }) {
+  const height = percent ? 166 : 290;
+  const left = 64, right = width - 18, top = 14, bottom = height - 33;
+  const x = (index) => data.length === 1 ? (left + right) / 2 : left + index * (right - left) / (data.length - 1);
+  const maximum = [...data, ...previous].reduce((max, row) => series.reduce((value, item) => Math.max(value, trendValue(row, item.key) || 0), max), 0);
+  const ticks = percent ? [0, .25, .5, .75, 1] : trendScale(maximum);
+  const y = (value) => bottom - value / ticks[ticks.length - 1] * (bottom - top);
+  const svg = trendSvg("svg", { viewBox: `0 0 ${width} ${height}`, width, height, class: "trend-chart", role: "img", tabindex: 0,
+    "aria-label": (percent ? "Доля отказов" : "Количество событий") + ". Стрелки влево и вправо выбирают интервал." });
+  const line = (x1, y1, x2, y2, className) => trendSvg("line", { x1, y1, x2, y2, class: className });
+  for (const tick of ticks) {
+    svg.append(line(left, y(tick), right, y(tick), tick === 0 ? "trend-axis" : "trend-grid"));
+    const label = percent ? rate.format(tick) : new Intl.NumberFormat("ru-RU", { notation: "compact", maximumFractionDigits: 1 }).format(tick);
+    svg.append(trendSvg("text", { x: left - 10, y: y(tick) + 4, "text-anchor": "end", class: "trend-tick" }, label));
+  }
+  const labelCount = Math.min(data.length, Math.max(2, Math.floor((right - left) / (granularity === "hour" ? 110 : 76)) + 1));
+  const indices = Array.from({ length: labelCount }, (_, i) => labelCount === 1 ? 0 : Math.round(i * (data.length - 1) / (labelCount - 1)));
+  indices.forEach((index) => {
+    const position = x(index);
+    svg.append(line(position, top, position, bottom, "trend-grid-vertical"));
+    svg.append(trendSvg("text", { x: position, y: bottom + 21, class: "trend-tick", "text-anchor": index === 0 && data.length > 1 ? "start" : index === data.length - 1 && data.length > 1 ? "end" : "middle" }, trendDate(data[index].day, granularity, true)));
+  });
+  function draw(rows, dashed) {
+    for (const item of series) {
+      let connected = false;
+      let path = "";
+      rows.slice(0, data.length).forEach((row, index) => {
+        const value = trendValue(row, item.key);
+        if (value == null) { connected = false; return; }
+        path += `${connected ? "L" : "M"}${x(index).toFixed(2)} ${y(value).toFixed(2)} `;
+        connected = true;
+      });
+      svg.append(trendSvg("path", { d: path, fill: "none", stroke: item.color, class: dashed ? "trend-line trend-previous" : "trend-line" }));
+      rows.slice(0, data.length).forEach((row, index) => {
+        const value = trendValue(row, item.key);
+        if (value != null && trendValue(rows[index - 1], item.key) == null && trendValue(rows[index + 1], item.key) == null) {
+          svg.append(trendSvg("circle", { cx: x(index), cy: y(value), r: 3, fill: item.color, opacity: dashed ? .55 : 1 }));
+        }
+      });
+    }
+  }
+  draw(previous, true);
+  draw(data, false);
+  const guide = line(left, top, left, bottom, "trend-guide");
+  svg.append(guide);
+  const markers = trendSvg("g");
+  svg.append(markers);
+  let selected = data.length - 1;
+  function update(index) {
+    selected = index;
+    guide.setAttribute("x1", x(index));
+    guide.setAttribute("x2", x(index));
+    markers.replaceChildren(...series.flatMap((item) => {
+      const value = trendValue(data[index], item.key);
+      return value == null ? [] : [trendSvg("circle", { cx: x(index), cy: y(value), r: 4, fill: item.color, stroke: "white", "stroke-width": 1.5 })];
+    }));
+  }
+  svg.addEventListener("pointermove", (event) => {
+    const rect = svg.getBoundingClientRect();
+    const position = (event.clientX - rect.left) * width / rect.width;
+    onSelect(Math.max(0, Math.min(data.length - 1, Math.round((position - left) / (right - left) * (data.length - 1)))));
+  });
+  svg.addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    onSelect(event.key === "Home" ? 0 : event.key === "End" ? data.length - 1 : Math.max(0, Math.min(data.length - 1, selected + (event.key === "ArrowLeft" ? -1 : 1))));
+  });
+  return { svg, update };
 }
 function renderTrend(report) {
   const target = $("trend");
+  if (trendObserver) trendObserver.disconnect();
   const granularity = { month: "месяцам", week: "неделям", day: "дням", hour: "часам" }[report.granularity] || "интервалам";
   const compare = report.trend_compare || {};
-  $("trend-caption").textContent = "Отдельные ряды по " + granularity + " · МСК. " + (compare.note || "");
-  if (!report.trend.length) return empty(target);
+  $("trend-caption").textContent = "По " + granularity + " · МСК. " + (compare.note || "");
   const data = report.trend;
+  if (!data.length) return empty(target);
   const previous = trendPrevious(report);
-  const series = [
-    ["attempts", "#1f4e79"],
-    ["checkouts", "#24765c"],
-    ["denials", "#c05242"],
-    ["checkins", "#b8860b"],
-  ];
-  const maximum = Math.max(1, ...data.flatMap((row) => series.map(([key]) => row[key] || 0)), ...previous.flatMap((row) => row ? series.map(([key]) => row[key] || 0) : [0]));
-  const width = Math.max(640, data.length * 18);
-  const height = 220;
-  const pad = 16;
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", "0 0 " + width + " " + height);
-  svg.setAttribute("class", "trend-chart");
-  svg.setAttribute("role", "img");
-  series.forEach(([key, color]) => {
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", linePath(data, key, width, height, maximum, pad));
-    path.setAttribute("fill", "none");
-    path.setAttribute("stroke", color);
-    path.setAttribute("stroke-width", "2");
-    svg.append(path);
-    if (previous.some(Boolean)) {
-      const prev = document.createElementNS("http://www.w3.org/2000/svg", "path");
-      prev.setAttribute("d", linePath(previous.map((row) => row || {}), key, width, height, maximum, pad));
-      prev.setAttribute("fill", "none");
-      prev.setAttribute("stroke", color);
-      prev.setAttribute("stroke-width", "1.5");
-      prev.setAttribute("stroke-dasharray", "4 3");
-      prev.setAttribute("opacity", "0.7");
-      svg.append(prev);
+  const hasPrevious = previous.some(Boolean);
+  const toolbar = el("div", "trend-toolbar");
+  const legend = el("div", "legend trend-legend");
+  const compareLabel = el("label", "trend-compare");
+  const toggle = el("input");
+  toggle.type = "checkbox";
+  toggle.checked = hasPrevious && trendShowPrevious;
+  toggle.disabled = !hasPrevious;
+  compareLabel.append(toggle, el("span", "trend-dash"), document.createTextNode("Предыдущий период"));
+  toolbar.append(legend, compareLabel);
+  const charts = el("div", "trend-plots");
+  const counts = el("div", "trend-plot");
+  const percent = el("div", "trend-plot");
+  const details = el("div", "trend-details");
+  details.setAttribute("aria-live", "polite");
+  charts.append(el("h3", "trend-heading", "Количество событий"), counts, el("h3", "trend-heading trend-rate-heading", "Доля отказов · %"), percent);
+  target.replaceChildren(toolbar, charts, details);
+  let selected = data.length - 1;
+  let plots = [];
+  let lastWidth = 0;
+  function select(index) {
+    selected = index;
+    for (const plot of plots) plot.update(index);
+    const row = data[index], prev = trendShowPrevious ? previous[index] : null;
+    const heading = el("div", "trend-detail-date", trendDate(row.day, report.granularity));
+    if (prev) heading.append(el("span", "quiet", "Сравнение: " + trendDate(prev.day, report.granularity)));
+    const metrics = el("div", "trend-detail-metrics");
+    for (const item of [...trendSeries, trendRate]) {
+      const value = (point) => {
+        const v = trendValue(point, item.key);
+        return v == null ? "—" : item === trendRate ? rate.format(v) : format(v);
+      };
+      const metric = el("div", "trend-detail-metric");
+      const label = el("span", "quiet", item.label);
+      const current = el("strong", "", value(row));
+      current.style.color = item.color;
+      metric.append(label, current);
+      if (prev) metric.append(el("span", "quiet", "Было " + value(prev)));
+      metrics.append(metric);
     }
-  });
-  data.forEach((row, index) => {
-    const hit = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-    const x = pad + (data.length === 1 ? 0 : index * (width - pad * 2) / (data.length - 1)) - 6;
-    hit.setAttribute("x", String(x));
-    hit.setAttribute("y", "0");
-    hit.setAttribute("width", "12");
-    hit.setAttribute("height", String(height));
-    hit.setAttribute("class", "trend-hit");
-    const prev = previous[index];
-    const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
-    title.textContent =
-      dateLabel(row.day) + " · Обращения: " + format(row.attempts) + " · Выдачи: " + format(row.checkouts)
-      + " · Отказы: " + format(row.denials) + " · Возвраты: " + format(row.checkins)
-      + " · Доля отказов: " + rate.format(row.denial_rate || 0)
-      + (prev ? " · Предыдущий период: обращения " + format(prev.attempts) + ", отказы " + format(prev.denials) + ", доля " + rate.format(prev.denial_rate || 0) : "");
-    hit.append(title);
-    svg.append(hit);
-  });
-  const rateSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  rateSvg.setAttribute("viewBox", "0 0 " + width + " 92");
-  rateSvg.setAttribute("class", "trend-rate");
-  const ratePath = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  ratePath.setAttribute("d", linePath(data.map((row) => ({ denial_rate: (row.denial_rate || 0) * 100 })), "denial_rate", width, 92, 100, 12));
-  ratePath.setAttribute("fill", "none");
-  ratePath.setAttribute("stroke", "#6b4c9a");
-  ratePath.setAttribute("stroke-width", "2");
-  rateSvg.append(ratePath);
-  if (previous.some(Boolean)) {
-    const prevRate = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    prevRate.setAttribute("d", linePath(previous.map((row) => ({ denial_rate: ((row && row.denial_rate) || 0) * 100 })), "denial_rate", width, 92, 100, 12));
-    prevRate.setAttribute("fill", "none");
-    prevRate.setAttribute("stroke", "#6b4c9a");
-    prevRate.setAttribute("stroke-dasharray", "4 3");
-    prevRate.setAttribute("stroke-width", "1.5");
-    rateSvg.append(prevRate);
+    details.replaceChildren(heading, metrics);
   }
-  const note = el("p", "quiet trend-note", "Доля отказов, шкала 0–100%." + (compare.available ? "" : " " + (compare.note || "")));
-  target.replaceChildren(svg, rateSvg, note);
+  function draw() {
+    const width = Math.max(280, Math.round(charts.clientWidth || 900));
+    lastWidth = width;
+    const common = { data, previous: trendShowPrevious ? previous : [], width, granularity: report.granularity, onSelect: select };
+    const visible = trendSeries.filter((item) => !trendHidden.has(item.key));
+    plots = [trendChart({ ...common, series: visible }), trendChart({ ...common, series: [trendRate], percent: true })];
+    counts.replaceChildren(plots[0].svg);
+    percent.replaceChildren(plots[1].svg);
+    select(selected);
+  }
+  for (const item of trendSeries) {
+    const button = el("button", "trend-series", item.label);
+    button.type = "button";
+    button.style.setProperty("--series-color", item.color);
+    button.setAttribute("aria-pressed", String(!trendHidden.has(item.key)));
+    button.addEventListener("click", () => {
+      if (trendHidden.has(item.key)) trendHidden.delete(item.key);
+      else trendHidden.add(item.key);
+      button.setAttribute("aria-pressed", String(!trendHidden.has(item.key)));
+      draw();
+    });
+    legend.append(button);
+  }
+  toggle.addEventListener("change", () => { trendShowPrevious = toggle.checked; draw(); });
+  draw();
+  trendObserver = new ResizeObserver(() => {
+    if (charts.clientWidth && Math.max(280, Math.round(charts.clientWidth)) !== lastWidth) draw();
+  });
+  trendObserver.observe(charts);
 }
 function renderHeatmap(target, rows, key, denialMode) {
   if (!rows.length) return empty(target);
@@ -834,12 +932,22 @@ function renderLlm(payload) {
   wrap.append(el("h3", "", "Рекомендации"));
   (body.recommendations || []).forEach((item) => {
     const target = [item.server, item.feature].filter(Boolean).join(" / ") || "Все источники";
-    wrap.append(el("h4", "", target + " · " + (item.priority === "high" ? "Высокий приоритет" : "Средний приоритет")), el("p", "", item.action || ""));
+    const klass = item.reason_class ? " · " + item.reason_class : "";
+    const status = item.confirmed ? "подтверждена" : "требует проверки";
+    wrap.append(el("h4", "", target + " · " + (item.priority === "high" ? "Высокий приоритет" : "Средний приоритет") + klass + " · " + status), el("p", "", item.action || ""));
     for (const [key,label] of [["expected_effect","Ожидаемый эффект"],["applicability","Условия"],["metric","Контроль"]]) {
       if (item[key]) wrap.append(el("p", "quiet", label + ": " + item[key]));
     }
     if (item.fact_ids?.length) wrap.append(el("p", "quiet", "Факты: " + item.fact_ids.join(", ")));
+    if (item.verification_actions?.length) wrap.append(el("p", "quiet", "Проверочные действия: " + item.verification_actions.join("; ")));
+    if (item.constraints?.length) wrap.append(el("p", "quiet", "Ограничения: " + item.constraints.join("; ")));
   });
+  if (report.result?.quality) {
+    const quality = report.result.quality;
+    wrap.append(el("p", "quiet", "Проверка рекомендаций: " + (quality.complete ? "поля и ограничения соблюдены" : "есть замечания")
+      + ". Неподтверждённых: " + (quality.unconfirmed ?? "—")
+      + ". Проверочные действия: " + (quality.verification_marked ? "указаны" : "неполные") + "."));
+  }
   wrap.append(el("h3", "", "План действий"));
   for (const [key,label] of [["days_7","7 дней"],["days_30","30 дней"],["days_90","90 дней"],["roles","Ответственные роли"]]) {
     const values = body.action_plan?.[key];
